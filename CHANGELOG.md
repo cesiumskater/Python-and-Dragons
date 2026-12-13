@@ -17,6 +17,38 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 Post-2.2.0 work, not yet tagged as a release: a full QA pass that hardened the
 game, plus documentation and repository housekeeping.
 
+### Changed — Saving
+- **Progress is now kept wherever you launch the game from.** Saves used to go
+  to the current folder, so launching from another folder looked like lost
+  progress. They now live in `~/.verdant_code/` (override with
+  `VERDANT_CODE_HOME`), and an old save in the launch folder is moved there once.
+- **Saves are written safely and privately:** a temp file swapped in on success
+  (no half-written saves), a `.bak` backup used if the main save is damaged, and
+  owner-only file permissions on macOS/Linux.
+- **Reset ALL progress is now in Settings** too (type `RESET` to confirm); it
+  deletes the save and its backup.
+
+### Fixed — Bug bash
+- **Act IX code challenges work.** They read one line, so multi-line answers
+  couldn't be entered; code is now typed or pasted over several lines, ending
+  with `END`. `asyncio`, `ast`, `threading`, `queue` and `ThreadPoolExecutor` were
+  never imported, so six challenges (including Final Battle Part I) could not be
+  passed. Seven passed on an empty answer; each now checks what it asks for.
+  Memory Management rejected correct generators on Python 3.13 (size check).
+  Player code now runs with `__name__ == '__main__'`. Removed literal `\n` text.
+- **Corrupt saves no longer crash the game** (non-object JSON, non-UTF-8 bytes);
+  out-of-range Act numbers are reset.
+- **"Continue your quest" picks the right lesson:** it no longer re-serves a
+  lesson already completed, and no longer claims "all lessons complete" while
+  earlier Acts are unfinished.
+- **Skipped lessons can earn their XP** when passed later; milestone
+  achievements are no longer missed when skips interleave, and count only
+  passed lessons.
+- **Menus stay open:** Story Mode returns to its own menu until you choose
+  "Return to main menu"; Reference Mode's "Back" returns to Act selection.
+- **Ctrl+C really saves** before saying "Progress saved".
+- Python version check no longer rejects a future Python 4.x.
+
 ### Fixed — Gameplay & QA (the v2.2.0 game)
 - **The storyline is readable again.** Each lesson's story and teaching text
   (about 170 lines for a typical lesson, up to about 1,000) was printed in one

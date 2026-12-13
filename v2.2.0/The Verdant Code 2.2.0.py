@@ -53,6 +53,13 @@ import builtins
 import random
 import math
 import time
+# Used by the Act IX code challenges, which run the player's code with them
+import ast
+import asyncio
+import inspect
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 # Fix Windows encoding issues
 if platform.system() == 'Windows':
@@ -87,7 +94,7 @@ class PreFlightCheck:
     def verify_python_installation(self) -> Tuple[bool, str]:
         '''Check Python version'''
         version = sys.version_info
-        if version.major >= 3 and version.minor >= 8:
+        if (version.major, version.minor) >= (3, 8):
             msg = f"✓ Python {version.major}.{version.minor}.{version.micro} detected"
             self.checks_passed['python'] = True
             return True, msg
@@ -121,8 +128,10 @@ class PreFlightCheck:
 
     def check_file_permissions(self) -> Tuple[bool, str]:
         '''Check if we can create save files'''
-        test_file = "verdant_code_test.tmp"
+        folder = default_save_dir()
+        test_file = os.path.join(folder, "verdant_code_test.tmp")
         try:
+            os.makedirs(folder, exist_ok=True)
             with open(test_file, 'w') as f:
                 f.write("test")
             os.remove(test_file)
@@ -227,6 +236,40 @@ class StoryPager:
 
     def __getattr__(self, name):
         return getattr(self.real, name)
+
+
+# ============================================================================
+# CODE CHALLENGE INPUT - lets players type or paste multi-line code
+# ============================================================================
+
+def read_player_code() -> Optional[str]:
+    '''Read a multi-line code answer, ended by a line with just END.
+
+    Returns the code, or None (after saying so) if nothing was entered.
+    '''
+    print("\nYour code: type or paste it below, then type END on a line")
+    print("by itself and press Enter. (Type END straight away to give up.)")
+    lines = []
+    while True:
+        try:
+            line = input("")
+        except EOFError:
+            break
+        if line.strip().upper() == "END":
+            break
+        lines.append(line)
+    code = "\n".join(lines)
+    if not code.strip():
+        print("\n[CHALLENGE FAILED] No code entered.")
+        return None
+    return code
+
+
+def player_globals(**extra) -> Dict[str, Any]:
+    '''A fresh namespace for running a player's challenge code'''
+    namespace = {'__name__': '__main__', '__builtins__': builtins}
+    namespace.update(extra)
+    return namespace
 
 
 # ============================================================================
@@ -479,11 +522,43 @@ class SkillAssessment:
 # ENHANCED GAME PROGRESS TRACKING
 # ============================================================================
 
+SAVE_FILE_NAME = "verdant_code_save.json"
+
+
+def default_save_dir() -> str:
+    '''Per-user folder for saves, the same wherever the game is launched from.
+
+    ~/.verdant_code on every OS (on Windows, C:\\Users\\<you>\\.verdant_code).
+    Set VERDANT_CODE_HOME to keep saves somewhere else.
+    '''
+    return os.environ.get('VERDANT_CODE_HOME') or os.path.join(
+        os.path.expanduser('~'), '.verdant_code')
+
+
+def default_save_path() -> str:
+    '''Full path of the player's save file'''
+    return os.path.join(default_save_dir(), SAVE_FILE_NAME)
+
+
+def _make_private(path: str, mode: int):
+    '''Owner-only permissions where the OS supports them (not Windows)'''
+    if os.name == 'posix':
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 class GameProgress:
     '''Tracks player progress with hero status'''
 
-    def __init__(self, save_file="verdant_code_save.json"):
+    def __init__(self, save_file: Optional[str] = None):
+        self.migrated_from = None
+        if save_file is None:
+            save_file = default_save_path()
+            self.migrated_from = self._migrate_legacy_save(save_file)
         self.save_file = save_file
+        self.backup_file = save_file + ".bak"
         self.player_name = 'Grixle Mossroot'
         self.current_act = 1
         self.current_scene = 0
@@ -506,12 +581,51 @@ class GameProgress:
         self.hero_rank = 'Unknown Wanderer'
         self.load_progress()
 
+    @staticmethod
+    def _migrate_legacy_save(save_file: str) -> Optional[str]:
+        '''Move a save from the old location (the launch folder) to save_file.
+
+        Older versions saved next to wherever the game was started, so the
+        progress seemed lost when launched from another folder. The old file
+        is renamed (not deleted) so it is never imported twice.
+        '''
+        legacy = os.path.abspath(SAVE_FILE_NAME)
+        if os.path.exists(save_file) or not os.path.isfile(legacy):
+            return None
+        if os.path.abspath(save_file) == legacy:
+            return None
+        try:
+            os.makedirs(os.path.dirname(save_file), exist_ok=True)
+            with open(legacy, 'rb') as src:
+                contents = src.read()
+            with open(save_file, 'wb') as dst:
+                dst.write(contents)
+            _make_private(save_file, 0o600)
+            os.replace(legacy, legacy + ".migrated")
+            return legacy
+        except OSError:
+            return None
+
     def load_progress(self):
-        '''Load saved progress'''
-        if os.path.exists(self.save_file):
+        '''Load saved progress, falling back to the backup if the save is damaged'''
+        # If the main save is damaged, don't let the next save overwrite
+        # the good backup with it
+        self._save_damaged = (os.path.exists(self.save_file)
+                              and not self._load_from(self.save_file))
+        if not self._save_damaged and os.path.exists(self.save_file):
+            return True
+        return self._load_from(self.backup_file)
+
+    def _load_from(self, path: str) -> bool:
+        '''Load progress from one file; False if missing or unreadable'''
+        if os.path.exists(path):
             try:
-                with open(self.save_file, 'r') as f:
+                with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                    if not isinstance(data, dict):
+                        # Valid JSON but not a save (a list, string, null...)
+                        return False
+
                     def _typed(key, default, kinds):
                         '''Save field with type check: null/mistyped values fall back'''
                         value = data.get(key, default)
@@ -532,8 +646,21 @@ class GameProgress:
                     self.time_played = _typed('time_played', 0, (int, float))
                     self.reputation = _typed('reputation', 0, (int, float))
                     self.hero_rank = _typed('hero_rank', 'Unknown Wanderer', str)
+
+                    # Keep only sane values so a hand-edited save can't break play
+                    if not 0 <= self.current_act <= 9:
+                        self.current_act = 0
+                    self.completed_lessons = [x for x in self.completed_lessons
+                                              if isinstance(x, str)]
+                    self.skipped_lessons = [x for x in self.skipped_lessons
+                                            if isinstance(x, str)]
+                    self.achievements = [x for x in self.achievements
+                                         if isinstance(x, str)]
+                    self.unlocked_acts = [x for x in self.unlocked_acts
+                                          if isinstance(x, int)]
                     return True
-            except (json.JSONDecodeError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, OSError):
+                # ValueError covers bad JSON and bytes that aren't UTF-8
                 return False
         return False
 
@@ -563,17 +690,38 @@ class GameProgress:
             'version': VERSION
         }
         try:
-            with open(self.save_file, 'w') as f:
+            folder = os.path.dirname(os.path.abspath(self.save_file))
+            os.makedirs(folder, exist_ok=True)
+            _make_private(folder, 0o700)
+
+            # Write a temp file and swap it in, so a crash or Ctrl+C mid-save
+            # can never leave a half-written (corrupt) save behind
+            tmp_file = self.save_file + ".tmp"
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            _make_private(tmp_file, 0o600)
+            if os.path.exists(self.save_file) and not getattr(self, '_save_damaged', False):
+                # Keep the last good save as a backup
+                os.replace(self.save_file, self.backup_file)
+            os.replace(tmp_file, self.save_file)
+            self._save_damaged = False
             return True
-        except (OSError, IOError, TypeError):
+        except (OSError, IOError, TypeError, ValueError):
             return False
 
     def complete_lesson(self, lesson_id: str, score: int = 10):
         '''Mark lesson complete'''
-        if lesson_id not in self.completed_lessons:
+        # A lesson skipped earlier and passed now earns its XP after all
+        earned_before = (lesson_id in self.completed_lessons
+                         and lesson_id not in self.skipped_lessons)
+        if not earned_before:
             old_rank = self.hero_rank
-            self.completed_lessons.append(lesson_id)
+            if lesson_id in self.skipped_lessons:
+                self.skipped_lessons.remove(lesson_id)
+            if lesson_id not in self.completed_lessons:
+                self.completed_lessons.append(lesson_id)
             self.total_score += score
             self.reputation += 5
             self.has_story_progress = True
@@ -593,18 +741,28 @@ class GameProgress:
             100: '🏛️ Centurion of Code — 100 lessons complete',
             181: '🐉 Master of the Verdant Code — every lesson complete',
         }
-        earned = milestones.get(len(self.completed_lessons))
-        if earned and earned not in self.achievements:
-            self.achievements.append(earned)
-            print(f"\n🏆 ACHIEVEMENT UNLOCKED: {earned}")
+        # Count lessons actually passed (skips don't count), and award every
+        # milestone reached so far, so none is missed when skips interleave
+        passed = self.lessons_passed()
+        for threshold, earned in milestones.items():
+            if passed >= threshold and earned not in self.achievements:
+                self.achievements.append(earned)
+                print(f"\n🏆 ACHIEVEMENT UNLOCKED: {earned}")
         if self.hero_rank != old_rank:
             badge = f'🎖️ Rank achieved: {self.hero_rank}'
             if badge not in self.achievements:
                 self.achievements.append(badge)
                 print(f"\n🏆 ACHIEVEMENT UNLOCKED: {badge}")
 
+    def lessons_passed(self) -> int:
+        '''Lessons completed by passing them (not by skipping)'''
+        skipped = set(self.skipped_lessons)
+        return sum(1 for x in self.completed_lessons if x not in skipped)
+
     def skip_lesson(self, lesson_id: str):
-        '''Mark lesson skipped'''
+        '''Mark lesson skipped (never un-earns a lesson already passed)'''
+        if lesson_id in self.completed_lessons and lesson_id not in self.skipped_lessons:
+            return
         if lesson_id not in self.skipped_lessons:
             self.skipped_lessons.append(lesson_id)
         if lesson_id not in self.completed_lessons:
@@ -648,19 +806,20 @@ class GameProgress:
             self.hero_rank = '⭐ MYTHIC HERO OF FRAYLON ⭐'
 
     def reset_all(self) -> bool:
-        '''Delete the save file and return every field to a brand-new game'''
-        if os.path.exists(self.save_file):
-            try:
-                os.remove(self.save_file)
-            except OSError:
-                return False
+        '''Delete the save (and its backup) and start a brand-new game'''
+        for path in (self.save_file, self.backup_file, self.save_file + ".tmp"):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    return False
         self.__init__(self.save_file)
         return True
 
     def manual_save(self):
         '''Manual save'''
         if self.save_progress():
-            print(f"\n[SAVE] Success!")
+            print(f"\n[SAVE] Success! Saved to {self.save_file}")
             print(f"       Act {self.current_act}")
             print(f"       {self.total_score} XP, {self.reputation} Rep")
             print(f"       {self.hero_rank}")
@@ -113986,6 +114145,8 @@ Write a NodeVisitor that counts:
 - Number of if statements
 - Number of for loops
 
+Store each count as an attribute of your visitor (e.g. self.functions).
+
 Test code:
 code = (triple quotes)
 def cast_spell(power):
@@ -114000,10 +114161,20 @@ def defend():
 (triple quotes)
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code)
+            namespace = player_globals(ast=ast)
+            exec(user_code, namespace)
+
+            visitors = [obj for obj in namespace.values()
+                        if isinstance(obj, type) and issubclass(obj, ast.NodeVisitor)
+                        and obj not in (ast.NodeVisitor, ast.NodeTransformer)]
+            if not visitors:
+                print("\n[CHALLENGE FAILED] No ast.NodeVisitor subclass found")
+                return False
 
             # Test the analyzer
             test_code = '''
@@ -114019,6 +114190,19 @@ def defend():
 '''
 
             tree = ast.parse(test_code)
+            analyzer = visitors[-1]()
+            analyzer.visit(tree)
+
+            # The test code has 2 functions, 2 if statements and 1 for loop
+            counts = []
+            for value in vars(analyzer).values():
+                values = value.values() if isinstance(value, dict) else [value]
+                counts.extend(v for v in values
+                              if isinstance(v, int) and not isinstance(v, bool))
+            if counts.count(2) < 2 or counts.count(1) < 1:
+                print("\n[CHALLENGE FAILED] Expected 2 functions, 2 if statements")
+                print(f"and 1 for loop. Your visitor recorded: {vars(analyzer)}")
+                return False
 
             print("\n[CHALLENGE COMPLETE +15 XP]")
             print("You've mastered code analysis! The Wyrm's spells are exposed!")
@@ -114220,10 +114404,31 @@ Requirements:
 Test: Write a cast_any_spell(spell: Spell) function
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code)
+            namespace = player_globals()
+            exec(user_code, namespace)
+
+            needed = ('Spell', 'FireSpell', 'IceSpell', 'cast_any_spell')
+            missing = [name for name in needed if name not in namespace]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Missing: {', '.join(missing)}")
+                return False
+
+            for name in ('FireSpell', 'IceSpell'):
+                spell_class = namespace[name]
+                if namespace['Spell'] in getattr(spell_class, '__mro__', ()):
+                    print(f"\n[CHALLENGE FAILED] {name} inherits from Spell -")
+                    print("a Protocol is satisfied by shape, not inheritance!")
+                    return False
+                if not isinstance(spell_class().cast(), str):
+                    print(f"\n[CHALLENGE FAILED] {name}().cast() must return a str")
+                    return False
+                namespace['cast_any_spell'](spell_class())
+
             print("\n[CHALLENGE COMPLETE +15 XP]")
             print("Protocol mastery achieved! The Wyrm's spell types are categorized!")
             return True
@@ -114506,13 +114711,23 @@ Write:
 HINT: Remember to use 'await' with asyncio.sleep() and asyncio.gather()!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            import time
+            namespace = player_globals(asyncio=asyncio, time=time)
             start = time.time()
-            exec(user_code, {'asyncio': asyncio, 'time': time})
+            exec(user_code, namespace)
             elapsed = time.time() - start
+
+            for name in ('cast_defense', 'defend_all'):
+                if not inspect.iscoroutinefunction(namespace.get(name)):
+                    print(f"\n[CHALLENGE FAILED] Write {name} as an 'async def' function")
+                    return False
+            if 'gather' not in user_code:
+                print("\n[CHALLENGE FAILED] Use asyncio.gather() to run the spells together")
+                return False
 
             # Should complete in ~0.5s if concurrent, ~2.5s if sequential
             if elapsed < 1.0:
@@ -114521,7 +114736,7 @@ HINT: Remember to use 'await' with asyncio.sleep() and asyncio.gather()!
                 print("You've mastered concurrent defense!")
                 return True
             else:
-                print(f"\n[PARTIAL SUCCESS +5 XP]")
+                print("\n[NOT QUITE - CHALLENGE NOT PASSED]")
                 print(f"Took {elapsed:.2f}s - spells may be running sequentially?")
                 print("Try using asyncio.gather() for true concurrency!")
                 return False
@@ -114894,10 +115109,21 @@ Requirements:
 The output should show concurrent production and consumption!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code, {'asyncio': asyncio})
+            namespace = player_globals(asyncio=asyncio)
+            exec(user_code, namespace)
+
+            needed = {'Queue': 'an asyncio.Queue', 'task_done': 'queue.task_done()',
+                      '.join(': 'await queue.join()', 'cancel(': 'task.cancel()'}
+            missing = [what for key, what in needed.items() if key not in user_code]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Your code needs: {', '.join(missing)}")
+                return False
+
             print("\n[CHALLENGE COMPLETE +20 XP]")
             print("All Wyrm heads defeated! Advanced async mastery achieved!")
             return True
@@ -115230,11 +115456,13 @@ After 40: 13
 ...
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
             # Setup test environment
-            test_globals = {'range': range, 'print': print}
+            test_globals = player_globals(range=range)
             exec(user_code, test_globals)
 
             if 'amplifier' in test_globals:
@@ -115597,10 +115825,12 @@ Fighting Iron Wyrm!
 Exiting battle arena...
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'BattleArena' in test_globals:
@@ -116158,22 +116388,24 @@ Requirements:
 HINT: Each builder method should return 'self' for chaining!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'SpellBuilder' in test_globals and 'Spell' in test_globals:
-                print("\\n[CHALLENGE COMPLETE +20 XP]")
+                print("\n[CHALLENGE COMPLETE +20 XP]")
                 print("Builder pattern mastered! Custom spells forged!")
                 return True
             else:
-                print("\\n[CHALLENGE FAILED] Missing Spell or SpellBuilder class")
+                print("\n[CHALLENGE FAILED] Missing Spell or SpellBuilder class")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Remember to return 'self' from each builder method!")
             return False
 
@@ -116674,10 +116906,12 @@ Requirements:
 HINT: Each decorator should call the wrapped spell's methods!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'BasicSpell' in test_globals and 'FireEnhancement' in test_globals:
@@ -117336,10 +117570,12 @@ Both observers should react!
 HINT: Store observers in a list and loop through them in notify()
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'EventSystem' in test_globals:
@@ -117879,10 +118115,12 @@ Requirements:
 HINT: map() should return Maybe.nothing() if self.is_nothing() is True!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'Maybe' in test_globals:
@@ -118401,17 +118639,20 @@ Generator should be MUCH smaller!
 HINT: Use 'yield' for generator, return [...] for list!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'sys': sys}
+            test_globals = player_globals(sys=sys)
             exec(user_code, test_globals)
 
             if 'process_efficiently' in test_globals:
                 gen = test_globals['process_efficiently'](1000)
                 gen_size = sys.getsizeof(gen)
 
-                if gen_size < 200:  # Generators are tiny
+                # A real generator, not a list (sizes vary by Python version)
+                if inspect.isgenerator(gen):
                     print(f"\n[CHALLENGE COMPLETE +20 XP]")
                     print(f"Memory-efficient processing mastered! Generator: {gen_size} bytes")
                     return True
@@ -118959,10 +119200,12 @@ Fast version should be 100-1000x faster!
 HINT: Set lookup is O(1), list lookup is O(n)!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'time': time}
+            test_globals = player_globals(time=time)
             exec(user_code, test_globals)
 
             if 'check_spells_fast' in test_globals:
@@ -119612,10 +119855,12 @@ Requirements:
 HINT: Use string methods like .isupper(), .isdigit() or regex!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'validate_password' in test_globals:
@@ -120230,10 +120475,12 @@ Should print both spells!
 HINT: Model stores data, View displays it, Controller coordinates!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if all(cls in test_globals for cls in ['SpellModel', 'SpellView', 'SpellController']):
@@ -120818,28 +121065,39 @@ Requirements:
 HINT: Use executor.map() or executor.submit() with as_completed()!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            import time
-            test_globals = {'print': print, 'time': time, 'ThreadPoolExecutor': ThreadPoolExecutor}
+            test_globals = player_globals(time=time, ThreadPoolExecutor=ThreadPoolExecutor)
 
             start = time.time()
             exec(user_code, test_globals)
             elapsed = time.time() - start
 
+            if not callable(test_globals.get('cast_spell')):
+                print("\n[CHALLENGE FAILED] No cast_spell(minion_id) function found")
+                return False
+            if 'ThreadPoolExecutor' not in user_code:
+                print("\n[CHALLENGE FAILED] Cast the spells with a ThreadPoolExecutor")
+                return False
+            if test_globals['cast_spell'](7) != "Minion 7 defeated!":
+                print("\n[CHALLENGE FAILED] cast_spell(7) should return 'Minion 7 defeated!'")
+                return False
+
             if elapsed < 5:  # Should be much faster than sequential (10s)
-                print(f"\\n[CHALLENGE COMPLETE +25 XP]")
+                print(f"\n[CHALLENGE COMPLETE +25 XP]")
                 print(f"Parallel spell casting mastered! Time: {elapsed:.2f}s")
                 print("All minions defeated in record time!")
                 return True
             else:
-                print(f"\\n[CHALLENGE FAILED] Too slow: {elapsed:.2f}s")
+                print(f"\n[CHALLENGE FAILED] Too slow: {elapsed:.2f}s")
                 print("Did you use parallel execution?")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use ThreadPoolExecutor with max_workers=5!")
             return False
 
@@ -121452,18 +121710,35 @@ All tasks should be processed!
 HINT: Use queue.Queue() for thread safety or a simple list with locks!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'threading': threading, 'time': time, 'queue': queue}
+            test_globals = player_globals(threading=threading, time=time, queue=queue)
             exec(user_code, test_globals)
 
-            print("\\n[CHALLENGE COMPLETE +25 XP]")
+            if 'TaskQueue' not in test_globals:
+                print("\n[CHALLENGE FAILED] No TaskQueue class found")
+                return False
+            if 'Thread' not in user_code:
+                print("\n[CHALLENGE FAILED] Run your workers with threading.Thread")
+                return False
+            task_queue = test_globals['TaskQueue']()
+            for task in ('scout', 'guard', 'heal'):
+                task_queue.add_task(task)
+            processed = {task_queue.process_task() for _ in range(3)}
+            if processed != {'scout', 'guard', 'heal'}:
+                print("\n[CHALLENGE FAILED] process_task() should return each added task")
+                print(f"Added scout, guard, heal - got back {processed}")
+                return False
+
+            print("\n[CHALLENGE COMPLETE +25 XP]")
             print("Task queue mastered! Distributed work processing achieved!")
             return True
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use queue.Queue() for thread-safe task queue!")
             return False
 
@@ -121899,10 +122174,12 @@ Test: Create 20 enemies, defeat them using ThreadPoolExecutor with
 This tests: OOP, threading, locks, and proper design!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'threading': threading, 'ThreadPoolExecutor': ThreadPoolExecutor}
+            test_globals = player_globals(threading=threading, ThreadPoolExecutor=ThreadPoolExecutor)
             exec(user_code, test_globals)
 
             # Test it
@@ -121921,23 +122198,23 @@ This tests: OOP, threading, locks, and proper design!
                 stats = system.get_stats()
 
                 if stats['defeated'] == 20 and stats['active'] == 0:
-                    print("\\n" + "="*75)
+                    print("\n" + "="*75)
                     print("    🏆 THE WYRM STAGGERS! PART I COMPLETE! 🏆")
                     print("="*75)
-                    print("\\n[CHALLENGE COMPLETE +50 XP]")
-                    print("\\nYou've wounded the Iron Wyrm with clean, concurrent code!")
+                    print("\n[CHALLENGE COMPLETE +50 XP]")
+                    print("\nYou've wounded the Iron Wyrm with clean, concurrent code!")
                     print("All 20 minions defeated with thread-safe operations!")
-                    print("\\nPrepare for Part II: The World's Salvation!")
+                    print("\nPrepare for Part II: The World's Salvation!")
                     return True
                 else:
-                    print(f"\\n[CHALLENGE FAILED] Stats incorrect: {stats}")
+                    print(f"\n[CHALLENGE FAILED] Stats incorrect: {stats}")
                     return False
             else:
-                print("\\n[CHALLENGE FAILED] No BattleSystem class found")
+                print("\n[CHALLENGE FAILED] No BattleSystem class found")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use locks around shared data access!")
             return False
 
@@ -122352,7 +122629,7 @@ But your adventure... has just begun.
                     🎊 CONGRATULATIONS! 🎊
 
             You have completed THE VERDANT CODE!
-                 All 9 Acts, 185 Lessons!
+                 All 10 Acts, 181 Lessons!
 
         From beginner to master, you persevered!
            The realm is saved by your code!
@@ -122399,34 +122676,63 @@ Requirements:
 This is your final proof of PYTHON MASTERY!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = read_player_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
-            print("\\n" + "="*75)
+            caster_class = test_globals.get('SpellCaster')
+            if not isinstance(caster_class, type):
+                print("\n[CHALLENGE FAILED] No SpellCaster class found")
+                return False
+            if not isinstance(getattr(caster_class, 'mana_percentage', None), property):
+                print("\n[CHALLENGE FAILED] mana_percentage must be a @property")
+                return False
+            caster = caster_class("Tester", 1, 100)
+            mana_before = caster.mana
+            caster.cast_spell("Fireball")
+            if not caster.mana < mana_before:
+                print("\n[CHALLENGE FAILED] cast_spell() should decrease mana")
+                return False
+
+            tree = ast.parse(user_code)
+            used = {type(node) for node in ast.walk(tree)}
+            calls = {node.func.id for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+            needed = {'a list comprehension': ast.ListComp in used,
+                      'map()': 'map' in calls,
+                      'try/except': ast.Try in used,
+                      'a with statement': ast.With in used}
+            missing = [what for what, ok in needed.items() if not ok]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Still missing: {', '.join(missing)}")
+                return False
+
+            print("\n" + "="*75)
             print("    🌟 THE IRON WYRM IS BANISHED FOREVER! 🌟")
             print("="*75)
-            print("\\n🏆 [CHALLENGE COMPLETE +100 XP] 🏆")
-            print("\\n" + "="*75)
+            print("\n🏆 [CHALLENGE COMPLETE +100 XP] 🏆")
+            print("\n" + "="*75)
             print("         🎓 YOU ARE A CERTIFIED PYTHON MASTER! 🎓")
             print("="*75)
-            print("\\nYou have:")
-            print("  ✓ Completed all 185 lessons across 9 Acts")
+            print("\nYou have:")
+            print("  ✓ Journeyed through all 10 Acts of the Verdant Code")
             print("  ✓ Mastered Python from basics to advanced")
             print("  ✓ Defeated the Iron Wyrm of complexity")
             print("  ✓ Saved the realm with clean code")
-            print("\\nYour journey from 'Hello World' to distributed systems")
+            print("\nYour journey from 'Hello World' to distributed systems")
             print("is complete. You are ready to build ANYTHING!")
-            print("\\nGo forth and code, MASTER GRIXLE!")
-            print("\\nThe realm thanks you. 🙏")
+            print("\nGo forth and code, MASTER GRIXLE!")
+            print("\nThe realm thanks you. 🙏")
             print("="*75)
             return True
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
-            print("\\nThe Wyrm's essence lingers... Try again!")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
+            print("\nThe Wyrm's essence lingers... Try again!")
             print("HINT: Review all the concepts - OOP, properties, comprehensions, error handling!")
             return False
 
@@ -122658,26 +122964,28 @@ def get_next_lesson(progress: GameProgress):
     Returns (lesson_instance, act_number, lesson_index) or (None, None, None) if complete.
     '''
     registry = get_lesson_registry()
+    acts = sorted(registry)
+    done = set(progress.completed_lessons)
 
     current_act = progress.current_act
+    if current_act not in registry:
+        current_act = acts[0]
 
-    # Check current act for incomplete lessons
-    if current_act in registry:
-        lessons = registry[current_act]
-        for i, lesson in enumerate(lessons):
-            if lesson.lesson_id not in progress.completed_lessons:
-                return (lesson, current_act, i)
+    # Search the current Act, then later Acts, then wrap around to any
+    # earlier Act the player jumped past - never re-serve a finished lesson
+    start = acts.index(current_act)
+    for act in acts[start:] + acts[:start]:
+        for i, lesson in enumerate(registry[act]):
+            if lesson.lesson_id not in done:
+                if act != progress.current_act:
+                    progress.current_act = act
+                    if act not in progress.unlocked_acts:
+                        progress.unlocked_acts.append(act)
+                    if progress.preferences.get('auto_save', True):
+                        progress.save_progress()
+                return (lesson, act, i)
 
-    # Current act complete, move to next act
-    next_act = current_act + 1
-    if next_act in registry and registry[next_act]:
-        progress.current_act = next_act
-        if next_act not in progress.unlocked_acts:
-            progress.unlocked_acts.append(next_act)
-        progress.save_progress()
-        return (registry[next_act][0], next_act, 0)
-
-    # All lessons complete!
+    # Every lesson in every Act is complete!
     return (None, None, None)
 
 
@@ -122692,41 +123000,51 @@ class StoryMode:
         self.progress = progress
 
     def run(self):
-        '''Run story mode'''
-        print("\n" + "=" * 70)
-        print("  STORY MODE - The Quest to Save Fraylon")
-        print("=" * 70)
-        print(f"\nHero: {self.progress.player_name}")
-        print(f"Rank: {self.progress.hero_rank}")
-        print(f"Act {self.progress.current_act} | {self.progress.total_score} XP | {self.progress.reputation} Rep")
-        print(f"Lessons: {len(self.progress.completed_lessons)} completed")
-        print()
+        '''Run story mode until the player returns to the main menu'''
+        while True:
+            p = self.progress
+            print("\n" + "=" * 70)
+            print("  STORY MODE - The Quest to Save Fraylon")
+            print("=" * 70)
+            print(f"\nHero: {p.player_name}")
+            print(f"Rank: {p.hero_rank}")
+            print(f"Act {p.current_act} | {p.total_score} XP | {p.reputation} Rep")
+            print(f"Lessons: {p.lessons_passed()} completed"
+                  + (f", {len(p.skipped_lessons)} skipped" if p.skipped_lessons else ""))
+            print()
 
-        print("Options:")
-        print("  1. Continue your quest")
-        print("  2. Jump to specific Act")
-        print("  3. View progress and achievements")
-        print("  4. Save game manually")
-        print("  5. Return to main menu")
-        print("  6. Reset storyline (delete ALL progress)")
-        print()
+            print("Options:")
+            print("  1. Continue your quest")
+            print("  2. Jump to specific Act")
+            print("  3. View progress and achievements")
+            print("  4. Save game manually")
+            print("  5. Return to main menu")
+            print("  6. Reset storyline (delete ALL progress)")
+            print()
 
-        choice = input("Choice (1-6): ").strip()
+            choice = input("Choice (1-6): ").strip()
 
-        if choice == '1':
-            self.continue_quest()
-        elif choice == '2':
-            self.jump_to_act()
-        elif choice == '3':
-            self.view_progress()
-        elif choice == '4':
-            self.progress.manual_save()
-            input("\n[Press Enter...]")
-        elif choice == '6':
-            self.reset_storyline()
+            if choice == '1':
+                self.continue_quest()
+            elif choice == '2':
+                self.jump_to_act()
+            elif choice == '3':
+                self.view_progress()
+            elif choice == '4':
+                p.manual_save()
+                input("\n[Press Enter...]")
+            elif choice == '5':
+                return
+            elif choice == '6':
+                if self.reset_storyline():
+                    # Back to the main menu, which starts the new game
+                    return
+            else:
+                print("\n⚠ Invalid choice. Enter 1-6.")
 
-    def reset_storyline(self):
-        '''Wipe all progress, only after the player types RESET to confirm'''
+    def reset_storyline(self) -> bool:
+        '''Wipe all progress, only after the player types RESET to confirm.
+        Returns True if the progress was reset.'''
         p = self.progress
         print("\n" + "=" * 70)
         print("  ⚠ RESET STORYLINE")
@@ -122742,13 +123060,15 @@ class StoryMode:
         if confirm != "RESET":
             print("\n✓ Reset cancelled. Your progress is safe.")
             input("\n[Press Enter...]")
-            return
+            return False
 
-        if p.reset_all():
+        reset = p.reset_all()
+        if reset:
             print("\n✓ All progress deleted. A new legend awaits...")
         else:
             print("\n⚠ Could not delete the save file. Your progress was NOT reset.")
         input("\n[Press Enter...]")
+        return reset
 
     def continue_quest(self):
         '''Continue from current position - run next lesson'''
@@ -122916,7 +123236,7 @@ class StoryMode:
         print(f"  Reputation: {self.progress.reputation}")
         print(f"  Skill Level: {self.progress.skill_level.title()}")
         print(f"\nProgress:")
-        print(f"  Lessons Completed: {len(self.progress.completed_lessons)}")
+        print(f"  Lessons Completed: {self.progress.lessons_passed()}")
         print(f"  Lessons Skipped: {len(self.progress.skipped_lessons)}")
         print(f"  Time Played: {int(self.progress.time_played // 60)} minutes")
         print(f"\nAchievements: {len(self.progress.achievements)}")
@@ -122929,21 +123249,26 @@ class ReferenceMode:
     '''Reference Mode - Browse without saves'''
 
     def run(self):
-        '''Run reference mode'''
-        print("\n" + "=" * 70)
-        print("  REFERENCE MODE - Library of Knowledge")
-        print("=" * 70)
-        print("\nBrowse topics without affecting Story Mode")
-        print("\nSelect Act to browse:")
-        for i in range(10):
-            print(f"  {i}. Act {i}")
-        print("  b. Back")
-        print()
+        '''Run reference mode until the player goes back'''
+        while True:
+            print("\n" + "=" * 70)
+            print("  REFERENCE MODE - Library of Knowledge")
+            print("=" * 70)
+            print("\nBrowse topics without affecting Story Mode")
+            print("\nSelect Act to browse:")
+            for i in range(10):
+                print(f"  {i}. Act {i}")
+            print("  b. Back to main menu")
+            print()
 
-        choice = input("Choice: ").strip().lower()
+            choice = input("Choice: ").strip().lower()
 
-        if choice != 'b' and choice.isdigit() and 0 <= int(choice) <= 9:
-            self.browse_act(int(choice))
+            if choice == 'b':
+                return
+            if choice.isdigit() and 0 <= int(choice) <= 9:
+                self.browse_act(int(choice))
+            else:
+                print("\n⚠ Invalid choice. Enter 0-9 or b.")
 
     def browse_act(self, act: int):
         '''Browse Act topics - show lessons and allow selection'''
@@ -123066,9 +123391,16 @@ def first_run_setup(progress: GameProgress):
     input("\n[Press Enter to begin...]")
 
 
-def main_menu():
+def main_menu(progress: Optional[GameProgress] = None):
     '''Main game menu'''
-    progress = GameProgress()
+    if progress is None:
+        progress = GameProgress()
+
+    if progress.migrated_from:
+        print(f"\n✓ Found your save in {progress.migrated_from}")
+        print(f"  It now lives in {progress.save_file}, so your progress is kept")
+        print("  wherever you start the game from.")
+        progress.migrated_from = None
 
     while True:
         # New game, or the storyline was just reset from Story Mode
@@ -123126,8 +123458,10 @@ def main_menu():
                 print(f"  3. Allow skipping: {'ON' if p.get('skip_enabled', True) else 'OFF'}")
                 print(f"  4. Page long story text: {'ON' if p.get('page_text', True) else 'OFF'}")
                 print("  5. Back")
+                print("  6. Reset ALL progress (start over from scratch)")
+                print(f"\n  Progress is saved to: {progress.save_file}")
                 print()
-                sett = input("Toggle (1-5): ").strip()
+                sett = input("Choose (1-6): ").strip()
                 if sett == '1':
                     p['show_hints'] = not p.get('show_hints', True)
                 elif sett == '2':
@@ -123139,6 +123473,10 @@ def main_menu():
                 elif sett == '5':
                     progress.save_progress()
                     break
+                elif sett == '6':
+                    if StoryMode(progress).reset_storyline():
+                        # The main menu starts the new game
+                        break
                 else:
                     print("\n⚠ Invalid choice")
         elif choice == '6':
@@ -123169,15 +123507,22 @@ def main_menu():
 
 def main():
     '''Main entry point'''
+    progress = None
     try:
         checker = PreFlightCheck()
         if not checker.run_all_checks():
             return
 
-        main_menu()
+        progress = GameProgress()
+        main_menu(progress)
 
     except (KeyboardInterrupt, EOFError):
-        print("\n\n⚠ Quest interrupted. Progress saved.")
+        saved =(progress is not None and progress.first_run_complete
+                 and progress.save_progress())
+        if saved:
+            print("\n\n⚠ Quest interrupted. Progress saved.")
+        else:
+            print("\n\n⚠ Quest interrupted.")
         print("Return when ready, hero.")
     except Exception as e:
         print("\n\n💥 ERROR")
