@@ -43,12 +43,13 @@ learner can download it and run it with nothing but Python installed.
 | Feature | Description |
 |---|---|
 | 🗺️ **181 lessons across 10 Acts** | A full path from setup (Act 0) to mastery (Act IX), each with story, teaching, and a challenge. |
-| ✅ **Graded challenges** | Every lesson ends in a 3-question quiz; you must answer a majority correctly to earn XP and advance. |
+| ✅ **Graded challenges** | Every lesson ends in a 3-question quiz (Act IX: a code challenge); you must answer a majority correctly to earn XP and advance. |
+| 💡 **Hints** | Type `H` at a quiz question (or `HINT` in a code challenge) for a hint, at the cost of half the lesson's XP. |
 | 📖 **Two play modes** | **Story Mode** (full quest, saves progress) and **Reference Mode** (browse any topic freely, no saves). |
 | 🧭 **Skill assessment** | A first-run wizard recommends your starting Act so beginners and experienced devs both start in the right place. |
-| 📈 **RPG progression** | Earn XP (~2,000 total), climb skill levels (Novice → Legendary) and hero ranks (Unknown Wanderer → Mythic Hero of Fraylon), and build reputation. |
+| 📈 **RPG progression** | Earn XP (4,267 max), climb skill levels (Novice → Legendary) and hero ranks (Unknown Wanderer → Mythic Hero of Fraylon), and build reputation. |
 | 💾 **Robust saves** | Auto-save after each lesson plus manual save; corrupt saves recover gracefully. |
-| ⚙️ **Settings** | Toggle hints, auto-save, lesson-skipping, and story paging, persisted to your save. |
+| ⚙️ **Settings** | Toggle hints, reset all progress, auto-save, lesson-skipping, and story paging, persisted to your save. |
 | 🧩 **Zero dependencies** | Pure Python standard library; runs on Windows, macOS, and Linux. |
 
 ---
@@ -138,9 +139,19 @@ starting point, but you can jump to any Act from Story Mode.
 
 **Progression systems:**
 
-- **XP** — ~10 XP per lesson (with a bonus finale), ~2,000 XP total.
-- **Skill level** (by XP): Novice → Apprentice → Adept → Expert → Master → Legendary.
-- **Hero rank** (by reputation): Unknown Wanderer → … → **Mythic Hero of Fraylon**.
+- **XP** — most lessons pay 10 XP; Act IX lessons pay 15–100 and the finales of
+  Acts IV–VIII pay 200. Finishing every lesson of Acts I, II, III and VI pays a
+  bonus (+50, +50, +100 and +1,000 XP). 4,267 XP in all.
+- **Scoring** — you earn a lesson's full XP by passing on your first try without
+  hints. A hint halves it, passing after a failed attempt gives 75%, and both
+  together give 25%. (A missed optional Knowledge Check doesn't count as a failed
+  attempt.) Hints can be turned off in Settings.
+- **Reputation** — 5 or more per lesson passed (1,520 in all). It is never cut by
+  hints or retries.
+- **Skill level** (by share of the maximum XP): Novice → Apprentice (3%) → Adept
+  (10%) → Expert (25%) → Master (45%) → Legendary (70%).
+- **Hero rank** (by share of the maximum Reputation): Unknown Wanderer → … →
+  **Mythic Hero of Fraylon** (98%, i.e. essentially every lesson passed).
 
 ---
 
@@ -154,7 +165,7 @@ so it is kept no matter which folder you launch the game from:
   exact path. Set the `VERDANT_CODE_HOME` environment variable to use another folder.
 - **When:** automatically after each completed lesson (if auto-save is on), on
   demand via *Save game manually*, when you exit, and if you quit with Ctrl+C.
-- **What's stored:** hero name, current Act, completed/skipped lessons, XP,
+- **What's stored:** hero name, current Act, completed/skipped/failed lessons, Act bonuses paid, XP,
   reputation, skill level, hero rank, achievements, time played, preferences, and
   the game version. Nothing secret (no passwords or personal data) is stored.
 - **Safe writes:** each save is written to a temporary file and then swapped in,

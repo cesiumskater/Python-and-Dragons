@@ -17,6 +17,24 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 Post-2.2.0 work, not yet tagged as a release: a full QA pass that hardened the
 game, plus documentation and repository housekeeping.
 
+### Changed — Rewards and hints
+- **Rewards now match the story.** Lessons pay what their text promises: Act IX
+  lessons 15–100 XP, the Act IV–VIII finales 200, and Acts I, II, III and VI a
+  completion bonus (+50, +50, +100/+50 Rep, +1,000) once every lesson in the Act
+  is passed. 4,267 XP and 1,520 Rep in all (was a flat 10 XP / 5 Rep, 2,000 XP).
+  Three "Act complete" banners that appeared mid-Act were removed, and wrong
+  totals ("Total XP: 10,000+", the Act VII recap) corrected.
+- **Hints.** Type `H` at any quiz question to rule out half the wrong answers,
+  or `HINT` in an Act IX code challenge (their printed hints moved behind it,
+  and the seven without one got one). The Settings toggle now controls this.
+- **Scoring:** full XP for a first-try pass without hints; a hint halves it;
+  a pass after a failed attempt gives 75%; both give 25%. Reputation is not
+  reduced. Failed attempts are saved. A missed optional Knowledge Check doesn't
+  count. A typo at a quiz prompt is asked again instead of marked wrong.
+- **Skill levels and hero ranks scale** with the new totals (Legendary at 70% of
+  the maximum XP instead of 40%; Mythic Hero at 98% of the maximum Rep).
+- Membership quiz: question 3 was never counted, so one slip failed the quiz.
+
 ### Changed — Saving
 - **Progress is now kept wherever you launch the game from.** Saves used to go
   to the current folder, so launching from another folder looked like lost
