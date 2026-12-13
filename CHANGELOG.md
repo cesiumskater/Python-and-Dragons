@@ -17,6 +17,71 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 Post-2.2.0 work, not yet tagged as a release: a full QA pass that hardened the
 game, plus documentation and repository housekeeping.
 
+### Changed — Rewards and hints
+- **Rewards now match the story.** Lessons pay what their text promises: Act IX
+  lessons 15–100 XP, the Act IV–VIII finales 200, and Acts I, II, III and VI a
+  completion bonus (+50, +50, +100/+50 Rep, +1,000) once every lesson in the Act
+  is passed. 4,267 XP and 1,520 Rep in all (was a flat 10 XP / 5 Rep, 2,000 XP).
+  Three "Act complete" banners that appeared mid-Act were removed, and the
+  story text of those lessons (Dictionary Comprehensions, Quicksort, Web APIs)
+  now leads on to the rest of their Act instead of declaring it finished.
+  Wrong totals ("Total XP: 10,000+", the Act VII recap) corrected.
+- **Hints.** Type `H` at any quiz question to rule out half the wrong answers,
+  or `HINT` in an Act IX code challenge (their printed hints moved behind it,
+  and the seven without one got one). The Settings toggle now controls this.
+- **Scoring:** full XP for a first-try pass without hints; a hint halves it;
+  a pass after a failed attempt gives 75%; both give 25%. Reputation is not
+  reduced. Failed attempts are saved. A missed optional Knowledge Check doesn't
+  count. A typo at a quiz prompt is asked again instead of marked wrong.
+- **Skill levels and hero ranks scale** with the new totals (Legendary at 70% of
+  the maximum XP instead of 40%; Mythic Hero at 98% of the maximum Rep).
+- Membership quiz: question 3 was never counted, so one slip failed the quiz.
+
+### Changed — Saving
+- **Progress is now kept wherever you launch the game from.** Saves used to go
+  to the current folder, so launching from another folder looked like lost
+  progress. They now live in `~/.verdant_code/` (override with
+  `VERDANT_CODE_HOME`), and an old save in the launch folder is moved there once.
+- **Saves are written safely and privately:** a temp file swapped in on success
+  (no half-written saves), a `.bak` backup used if the main save is damaged, and
+  owner-only file permissions on macOS/Linux.
+- **Reset ALL progress is now in Settings** too (type `RESET` to confirm); it
+  deletes the save and its backup.
+
+### Fixed — Bug bash
+- **Act IX code challenges work.** They read one line, so multi-line answers
+  couldn't be entered; code is now typed or pasted over several lines, ending
+  with `END`. `asyncio`, `ast`, `threading`, `queue` and `ThreadPoolExecutor` were
+  never imported, so six challenges (including Final Battle Part I) could not be
+  passed. Seven passed on an empty answer; each now checks what it asks for.
+  Memory Management rejected correct generators on Python 3.13 (size check).
+  Player code now runs with `__name__ == '__main__'`. Removed literal `\n` text.
+- **Corrupt saves no longer crash the game** (non-object JSON, non-UTF-8 bytes);
+  out-of-range Act numbers are reset.
+- **"Continue your quest" picks the right lesson:** it no longer re-serves a
+  lesson already completed, and no longer claims "all lessons complete" while
+  earlier Acts are unfinished.
+- **Skipped lessons can earn their XP** when passed later; milestone
+  achievements are no longer missed when skips interleave, and count only
+  passed lessons.
+- **Menus stay open:** Story Mode returns to its own menu until you choose
+  "Return to main menu"; Reference Mode's "Back" returns to Act selection.
+- **Ctrl+C really saves** before saying "Progress saved".
+- Python version check no longer rejects a future Python 4.x.
+- **Mythic Hero of Fraylon is reachable.** Each lesson gives +5 Rep (905 in
+  all), but the top ranks needed 1,200 and 1,800, so passing every lesson
+  topped out at Logic Master. Rank thresholds now fit the 905 available
+  (Mythic Hero at 900); saves from earlier versions get their rank recomputed.
+- **Quiz accuracy:** three questions taught something inaccurate - a directory
+  with `__init__.py` is a *package* (not a module), `filter()` returns an
+  iterator (the question now wraps it in `list()`), and the f-string alignment
+  question used an undefined variable.
+- **Reference Mode** practice now says whether you passed (it always said
+  "Practice complete!"), and it honours the "Page long story text" setting.
+- The end-of-game screen mentions lessons you skipped instead of calling you a
+  master regardless; no "Progress saved!" message when auto-save is off or the
+  save failed; pressing Enter at "Use default?" keeps the default hero.
+
 ### Fixed — Gameplay & QA (the v2.2.0 game)
 - **The storyline is readable again.** Each lesson's story and teaching text
   (about 170 lines for a typical lesson, up to about 1,000) was printed in one

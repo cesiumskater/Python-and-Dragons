@@ -36,7 +36,7 @@ Every lesson is a step on the path to becoming the legendary Syntax Sage
 and ultimately, the Mythic Hero of Fraylon.
 
 Total: 181 fully implemented lessons across 10 Acts
-XP Available: 2,715
+XP Available: 4,267 (full XP needs first-try passes without hints)
 File size: 4.4 MB (123,365 lines)
 Status: PRODUCTION READY
 '''
@@ -53,6 +53,13 @@ import builtins
 import random
 import math
 import time
+# Used by the Act IX code challenges, which run the player's code with them
+import ast
+import asyncio
+import inspect
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 # Fix Windows encoding issues
 if platform.system() == 'Windows':
@@ -70,7 +77,7 @@ VERSION = "2.2.0"
 RELEASE_DATE = "January 23, 2026"
 RELEASE_TYPE = "Master Edition - All Acts Complete (181 Lessons)"
 TOPICS_COUNT = 181
-TOTAL_XP_AVAILABLE = 2000  # 180 lessons x10 + persistence_finale 200
+TOTAL_XP_AVAILABLE = None  # set from the reward table once lessons are defined
 
 
 # ============================================================================
@@ -87,7 +94,7 @@ class PreFlightCheck:
     def verify_python_installation(self) -> Tuple[bool, str]:
         '''Check Python version'''
         version = sys.version_info
-        if version.major >= 3 and version.minor >= 8:
+        if (version.major, version.minor) >= (3, 8):
             msg = f"✓ Python {version.major}.{version.minor}.{version.micro} detected"
             self.checks_passed['python'] = True
             return True, msg
@@ -121,8 +128,10 @@ class PreFlightCheck:
 
     def check_file_permissions(self) -> Tuple[bool, str]:
         '''Check if we can create save files'''
-        test_file = "verdant_code_test.tmp"
+        folder = default_save_dir()
+        test_file = os.path.join(folder, "verdant_code_test.tmp")
         try:
+            os.makedirs(folder, exist_ok=True)
             with open(test_file, 'w') as f:
                 f.write("test")
             os.remove(test_file)
@@ -227,6 +236,17 @@ class StoryPager:
 
     def __getattr__(self, name):
         return getattr(self.real, name)
+
+
+# ============================================================================
+# CODE CHALLENGE INPUT - lets players type or paste multi-line code
+# ============================================================================
+
+def player_globals(**extra) -> Dict[str, Any]:
+    '''A fresh namespace for running a player's challenge code'''
+    namespace = {'__name__': '__main__', '__builtins__': builtins}
+    namespace.update(extra)
+    return namespace
 
 
 # ============================================================================
@@ -479,11 +499,43 @@ class SkillAssessment:
 # ENHANCED GAME PROGRESS TRACKING
 # ============================================================================
 
+SAVE_FILE_NAME = "verdant_code_save.json"
+
+
+def default_save_dir() -> str:
+    '''Per-user folder for saves, the same wherever the game is launched from.
+
+    ~/.verdant_code on every OS (on Windows, C:\\Users\\<you>\\.verdant_code).
+    Set VERDANT_CODE_HOME to keep saves somewhere else.
+    '''
+    return os.environ.get('VERDANT_CODE_HOME') or os.path.join(
+        os.path.expanduser('~'), '.verdant_code')
+
+
+def default_save_path() -> str:
+    '''Full path of the player's save file'''
+    return os.path.join(default_save_dir(), SAVE_FILE_NAME)
+
+
+def _make_private(path: str, mode: int):
+    '''Owner-only permissions where the OS supports them (not Windows)'''
+    if os.name == 'posix':
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 class GameProgress:
     '''Tracks player progress with hero status'''
 
-    def __init__(self, save_file="verdant_code_save.json"):
+    def __init__(self, save_file: Optional[str] = None):
+        self.migrated_from = None
+        if save_file is None:
+            save_file = default_save_path()
+            self.migrated_from = self._migrate_legacy_save(save_file)
         self.save_file = save_file
+        self.backup_file = save_file + ".bak"
         self.player_name = 'Grixle Mossroot'
         self.current_act = 1
         self.current_scene = 0
@@ -500,18 +552,59 @@ class GameProgress:
             'skip_enabled': True
         }
         self.achievements = []
+        self.failed_lessons = []   # lessons whose challenge was failed at least once
+        self.act_bonuses = []      # Acts whose completion bonus was paid
         self.time_played = 0
         self.session_start = time.time()
         self.reputation = 0
         self.hero_rank = 'Unknown Wanderer'
         self.load_progress()
 
+    @staticmethod
+    def _migrate_legacy_save(save_file: str) -> Optional[str]:
+        '''Move a save from the old location (the launch folder) to save_file.
+
+        Older versions saved next to wherever the game was started, so the
+        progress seemed lost when launched from another folder. The old file
+        is renamed (not deleted) so it is never imported twice.
+        '''
+        legacy = os.path.abspath(SAVE_FILE_NAME)
+        if os.path.exists(save_file) or not os.path.isfile(legacy):
+            return None
+        if os.path.abspath(save_file) == legacy:
+            return None
+        try:
+            os.makedirs(os.path.dirname(save_file), exist_ok=True)
+            with open(legacy, 'rb') as src:
+                contents = src.read()
+            with open(save_file, 'wb') as dst:
+                dst.write(contents)
+            _make_private(save_file, 0o600)
+            os.replace(legacy, legacy + ".migrated")
+            return legacy
+        except OSError:
+            return None
+
     def load_progress(self):
-        '''Load saved progress'''
-        if os.path.exists(self.save_file):
+        '''Load saved progress, falling back to the backup if the save is damaged'''
+        # If the main save is damaged, don't let the next save overwrite
+        # the good backup with it
+        self._save_damaged = (os.path.exists(self.save_file)
+                              and not self._load_from(self.save_file))
+        if not self._save_damaged and os.path.exists(self.save_file):
+            return True
+        return self._load_from(self.backup_file)
+
+    def _load_from(self, path: str) -> bool:
+        '''Load progress from one file; False if missing or unreadable'''
+        if os.path.exists(path):
             try:
-                with open(self.save_file, 'r') as f:
+                with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                    if not isinstance(data, dict):
+                        # Valid JSON but not a save (a list, string, null...)
+                        return False
+
                     def _typed(key, default, kinds):
                         '''Save field with type check: null/mistyped values fall back'''
                         value = data.get(key, default)
@@ -529,11 +622,36 @@ class GameProgress:
                     self.first_run_complete = bool(data.get('first_run_complete', False))
                     self.preferences = _typed('preferences', self.preferences, dict)
                     self.achievements = _typed('achievements', [], list)
+                    self.failed_lessons = [x for x in _typed('failed_lessons', [], list)
+                                           if isinstance(x, str)]
+                    self.act_bonuses = [x for x in _typed('act_bonuses', [], list)
+                                        if isinstance(x, int)]
                     self.time_played = _typed('time_played', 0, (int, float))
                     self.reputation = _typed('reputation', 0, (int, float))
                     self.hero_rank = _typed('hero_rank', 'Unknown Wanderer', str)
+
+                    # Keep only sane values so a hand-edited save can't break play
+                    if not 0 <= self.current_act <= 9:
+                        self.current_act = 0
+                    self.completed_lessons = [x for x in self.completed_lessons
+                                              if isinstance(x, str)]
+                    self.skipped_lessons = [x for x in self.skipped_lessons
+                                            if isinstance(x, str)]
+                    self.achievements = [x for x in self.achievements
+                                         if isinstance(x, str)]
+                    self.unlocked_acts = [x for x in self.unlocked_acts
+                                          if isinstance(x, int)]
+
+                    # Rank and level follow from XP and Rep; recompute them so
+                    # a save from an older version shows the right ones
+                    self._update_skill_level()
+                    self._update_hero_rank()
+                    badge = f'🎖️ Rank achieved: {self.hero_rank}'
+                    if self.hero_rank != 'Unknown Wanderer' and badge not in self.achievements:
+                        self.achievements.append(badge)
                     return True
-            except (json.JSONDecodeError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, OSError):
+                # ValueError covers bad JSON and bytes that aren't UTF-8
                 return False
         return False
 
@@ -556,6 +674,8 @@ class GameProgress:
             'first_run_complete': self.first_run_complete,
             'preferences': self.preferences,
             'achievements': self.achievements,
+            'failed_lessons': self.failed_lessons,
+            'act_bonuses': self.act_bonuses,
             'time_played': self.time_played,
             'reputation': self.reputation,
             'hero_rank': self.hero_rank,
@@ -563,26 +683,77 @@ class GameProgress:
             'version': VERSION
         }
         try:
-            with open(self.save_file, 'w') as f:
+            folder = os.path.dirname(os.path.abspath(self.save_file))
+            os.makedirs(folder, exist_ok=True)
+            _make_private(folder, 0o700)
+
+            # Write a temp file and swap it in, so a crash or Ctrl+C mid-save
+            # can never leave a half-written (corrupt) save behind
+            tmp_file = self.save_file + ".tmp"
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            _make_private(tmp_file, 0o600)
+            if os.path.exists(self.save_file) and not getattr(self, '_save_damaged', False):
+                # Keep the last good save as a backup
+                os.replace(self.save_file, self.backup_file)
+            os.replace(tmp_file, self.save_file)
+            self._save_damaged = False
             return True
-        except (OSError, IOError, TypeError):
+        except (OSError, IOError, TypeError, ValueError):
             return False
 
-    def complete_lesson(self, lesson_id: str, score: int = 10):
+    def lesson_earned(self, lesson_id: str) -> bool:
+        '''True if the lesson was already passed (not just skipped)'''
+        return (lesson_id in self.completed_lessons
+                and lesson_id not in self.skipped_lessons)
+
+    def has_failed_before(self, lesson_id: str) -> bool:
+        '''True if this lesson's challenge was failed at least once'''
+        return lesson_id in self.failed_lessons
+
+    def record_failed_attempt(self, lesson_id: str):
+        '''Remember a failed challenge: a later pass earns 75% (see reward_multiplier)'''
+        if lesson_id not in self.failed_lessons:
+            self.failed_lessons.append(lesson_id)
+            if self.preferences.get('auto_save', True):
+                self.save_progress()
+
+    def complete_lesson(self, lesson_id: str, score: int = 10, rep: int = 5):
         '''Mark lesson complete'''
-        if lesson_id not in self.completed_lessons:
+        # A lesson skipped earlier and passed now earns its XP after all
+        if not self.lesson_earned(lesson_id):
             old_rank = self.hero_rank
-            self.completed_lessons.append(lesson_id)
+            if lesson_id in self.skipped_lessons:
+                self.skipped_lessons.remove(lesson_id)
+            if lesson_id not in self.completed_lessons:
+                self.completed_lessons.append(lesson_id)
             self.total_score += score
-            self.reputation += 5
+            self.reputation += rep
             self.has_story_progress = True
+            self._check_act_bonus(lesson_id)
             self._update_skill_level()
             self._update_hero_rank()
             self._check_achievements(old_rank)
 
             if self.preferences.get('auto_save', True):
                 self.save_progress()
+
+    def _check_act_bonus(self, lesson_id: str):
+        '''Pay an Act's completion bonus once every lesson in it is passed'''
+        for act, lessons in get_lesson_registry().items():
+            ids = [lesson.lesson_id for lesson in lessons]
+            if lesson_id not in ids:
+                continue
+            bonus_xp, bonus_rep = ACT_BONUSES.get(act, (0, 0))
+            if ((bonus_xp or bonus_rep) and act not in self.act_bonuses
+                    and all(self.lesson_earned(x) for x in ids)):
+                self.act_bonuses.append(act)
+                self.total_score += bonus_xp
+                self.reputation += bonus_rep
+                print(f"\n🏆 ACT {act} COMPLETE! Bonus: +{bonus_xp} XP, +{bonus_rep} Rep")
+            return
 
     def _check_achievements(self, old_rank: str):
         '''Award milestone and rank achievements'''
@@ -593,18 +764,28 @@ class GameProgress:
             100: '🏛️ Centurion of Code — 100 lessons complete',
             181: '🐉 Master of the Verdant Code — every lesson complete',
         }
-        earned = milestones.get(len(self.completed_lessons))
-        if earned and earned not in self.achievements:
-            self.achievements.append(earned)
-            print(f"\n🏆 ACHIEVEMENT UNLOCKED: {earned}")
+        # Count lessons actually passed (skips don't count), and award every
+        # milestone reached so far, so none is missed when skips interleave
+        passed = self.lessons_passed()
+        for threshold, earned in milestones.items():
+            if passed >= threshold and earned not in self.achievements:
+                self.achievements.append(earned)
+                print(f"\n🏆 ACHIEVEMENT UNLOCKED: {earned}")
         if self.hero_rank != old_rank:
             badge = f'🎖️ Rank achieved: {self.hero_rank}'
             if badge not in self.achievements:
                 self.achievements.append(badge)
                 print(f"\n🏆 ACHIEVEMENT UNLOCKED: {badge}")
 
+    def lessons_passed(self) -> int:
+        '''Lessons completed by passing them (not by skipping)'''
+        skipped = set(self.skipped_lessons)
+        return sum(1 for x in self.completed_lessons if x not in skipped)
+
     def skip_lesson(self, lesson_id: str):
-        '''Mark lesson skipped'''
+        '''Mark lesson skipped (never un-earns a lesson already passed)'''
+        if lesson_id in self.completed_lessons and lesson_id not in self.skipped_lessons:
+            return
         if lesson_id not in self.skipped_lessons:
             self.skipped_lessons.append(lesson_id)
         if lesson_id not in self.completed_lessons:
@@ -613,54 +794,60 @@ class GameProgress:
         if self.preferences.get('auto_save', True):
             self.save_progress()
 
+    # Share of the game's maximum XP needed for each skill level
+    SKILL_LEVELS = [
+        (0.70, 'legendary'),
+        (0.45, 'master'),
+        (0.25, 'expert'),
+        (0.10, 'adept'),
+        (0.03, 'apprentice'),
+        (0.0, 'novice'),
+    ]
+
+    # Share of the game's maximum Reputation needed for each rank. Rep is
+    # never reduced by hints, so Mythic Hero means (nearly) every lesson passed.
+    HERO_RANKS = [
+        (0.98, '⭐ MYTHIC HERO OF FRAYLON ⭐'),
+        (0.66, 'The Syntax Sage'),
+        (0.44, 'Logic Master'),
+        (0.28, 'Syntax Mage'),
+        (0.17, 'Code Weaver'),
+        (0.08, 'Grove Guardian'),
+        (0.03, 'Novice Druid'),
+        (0.0, 'Unknown Wanderer'),
+    ]
+
     def _update_skill_level(self):
-        '''Update skill level'''
-        if self.total_score < 50:
-            self.skill_level = 'novice'
-        elif self.total_score < 150:
-            self.skill_level = 'apprentice'
-        elif self.total_score < 300:
-            self.skill_level = 'adept'
-        elif self.total_score < 500:
-            self.skill_level = 'expert'
-        elif self.total_score < 800:
-            self.skill_level = 'master'
-        else:
-            self.skill_level = 'legendary'
+        '''Update skill level from XP, relative to the game's maximum'''
+        share = self.total_score / max(1, max_total_xp())
+        for needed, level in self.SKILL_LEVELS:
+            if share >= needed:
+                self.skill_level = level
+                return
 
     def _update_hero_rank(self):
-        '''Update hero rank'''
-        if self.reputation < 50:
-            self.hero_rank = 'Unknown Wanderer'
-        elif self.reputation < 150:
-            self.hero_rank = 'Novice Druid'
-        elif self.reputation < 300:
-            self.hero_rank = 'Grove Guardian'
-        elif self.reputation < 500:
-            self.hero_rank = 'Code Weaver'
-        elif self.reputation < 800:
-            self.hero_rank = 'Syntax Mage'
-        elif self.reputation < 1200:
-            self.hero_rank = 'Logic Master'
-        elif self.reputation < 1800:
-            self.hero_rank = 'The Syntax Sage'
-        else:
-            self.hero_rank = '⭐ MYTHIC HERO OF FRAYLON ⭐'
+        '''Update hero rank from reputation, relative to the game's maximum'''
+        share = self.reputation / max(1, max_total_rep())
+        for needed, rank in self.HERO_RANKS:
+            if share >= needed:
+                self.hero_rank = rank
+                return
 
     def reset_all(self) -> bool:
-        '''Delete the save file and return every field to a brand-new game'''
-        if os.path.exists(self.save_file):
-            try:
-                os.remove(self.save_file)
-            except OSError:
-                return False
+        '''Delete the save (and its backup) and start a brand-new game'''
+        for path in (self.save_file, self.backup_file, self.save_file + ".tmp"):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    return False
         self.__init__(self.save_file)
         return True
 
     def manual_save(self):
         '''Manual save'''
         if self.save_progress():
-            print(f"\n[SAVE] Success!")
+            print(f"\n[SAVE] Success! Saved to {self.save_file}")
             print(f"       Act {self.current_act}")
             print(f"       {self.total_score} XP, {self.reputation} Rep")
             print(f"       {self.hero_rank}")
@@ -668,6 +855,21 @@ class GameProgress:
         else:
             print(f"\n[ERROR] Save failed")
             return False
+
+
+def reward_multiplier(hint_used: bool, failed_before: bool) -> float:
+    '''Share of a lesson's XP earned when it is passed.
+
+    Full XP for a first-try pass with no hints; a hint halves it; passing
+    after a failed attempt gives 75%; a hint plus an earlier failure, 25%.
+    '''
+    if hint_used and failed_before:
+        return 0.25
+    if hint_used:
+        return 0.5
+    if failed_before:
+        return 0.75
+    return 1.0
 
 
 # ============================================================================
@@ -682,12 +884,72 @@ class Lesson:
         self.title = title
         self.description = description
         self.xp_reward = xp_reward  # Default 10 XP per lesson
+        self.rep_reward = 5         # Reputation for passing (never reduced)
+        self.hint_used = False      # Set when the player asks for a hint
+        self.hints_enabled = True   # The 'Offer hints' setting
         self.completed = False
         self.skippable = True
         self.common_pitfalls = []
         self.best_practices = []
         self.key_concepts = []
         self.real_world_apps = []
+
+    def ask_answer(self, correct: str, letters: str = "ABCD") -> str:
+        '''Ask one multiple-choice question; H shows a hint.
+
+        correct holds the right letter(s). A hint rules out half of the
+        wrong answers and halves the lesson's XP (see reward_multiplier).
+        Anything that isn't a valid letter is asked again, not marked wrong.
+        '''
+        choices = "/".join(letters)
+        prompt = (f"Your answer ({choices}, or H for a hint): " if self.hints_enabled
+                  else f"Your answer ({choices}): ")
+        hint_shown = False
+        while True:
+            answer = input(prompt).strip().upper()
+            if answer in letters and len(answer) == 1:
+                return answer
+            if answer in ('H', 'HINT') and self.hints_enabled:
+                if hint_shown:
+                    print("You already have the hint for this question.")
+                    continue
+                wrong = [x for x in letters if x not in correct]
+                ruled_out = sorted(random.sample(wrong, max(1, len(letters) // 2)
+                                                 if len(wrong) > 1 else len(wrong)))
+                print(f"💡 Hint: the answer is NOT {' or '.join(ruled_out)}."
+                      " (A hint halves this lesson's XP.)")
+                self.hint_used = True
+                hint_shown = True
+                continue
+            print(f"Please enter {', '.join(letters)}"
+                  + (" or H for a hint." if self.hints_enabled else "."))
+
+    def read_code(self) -> Optional[str]:
+        '''Read a multi-line code answer; a line with just HINT shows a hint'''
+        hint = CODE_HINTS.get(self.lesson_id) if self.hints_enabled else None
+        print("\nYour code: type or paste it below, then type END on a line")
+        print("by itself and press Enter. (Type END straight away to give up.)")
+        if hint:
+            print("Stuck? Type HINT on a line by itself (a hint halves this lesson's XP).")
+        lines = []
+        while True:
+            try:
+                line = input("")
+            except EOFError:
+                break
+            command = line.strip().upper()
+            if command == "END":
+                break
+            if command == "HINT" and hint:
+                print(f"💡 Hint: {hint}")
+                self.hint_used = True
+                continue
+            lines.append(line)
+        code = "\n".join(lines)
+        if not code.strip():
+            print("\n[CHALLENGE FAILED] No code entered.")
+            return None
+        return code
 
     def introduce(self):
         '''Display intro'''
@@ -721,8 +983,12 @@ class Lesson:
         print("  (t) Take the quiz now - pass it to earn the lesson's XP and move on")
         print("  (c) Continue to the lesson (default)")
         print("  (s) Skip this lesson entirely, no quiz")
-        print("\nPassing the quiz earns full XP. Skipping without it earns no XP,")
-        print("but still unlocks the next lesson.")
+        print("\nPassing the quiz earns the lesson's XP. Skipping without it earns no")
+        print("XP, but still unlocks the next lesson.")
+        print("\nScoring: full XP when you pass on your first try without hints.")
+        print("A hint halves it; passing after a failed attempt gives 75%;")
+        print("both together give 25%. (A missed knowledge check doesn't count")
+        print("as a failed attempt.)")
         print()
 
         while True:
@@ -805,6 +1071,9 @@ class Lesson:
         # Set the scene before offering the knowledge check
         self.introduce()
 
+        self.hints_enabled = not progress or progress.preferences.get('show_hints', True)
+        recording = bool(progress and save_progress)
+
         if skip_allowed:
             skip_choice = self.can_skip()
 
@@ -813,12 +1082,13 @@ class Lesson:
                 progress.skip_lesson(self.lesson_id)
                 return True
             elif skip_choice == 'quiz':
+                self.hint_used = False
                 if self.quick_quiz():
-                    # Proven knowledge earns the lesson's full reward
-                    print(f"\n✓ Quiz passed! Knowledge proven - +{self.xp_reward} XP")
-                    progress.complete_lesson(self.lesson_id, score=self.xp_reward)
+                    print("\n✓ Quiz passed! Knowledge proven.")
+                    self._award(progress)
                     return True
                 else:
+                    # A pre-test before being taught: not a failed attempt
                     print("\n➤ Not quite - let's go through the lesson together.")
 
         self.teach_paged(paged)
@@ -826,12 +1096,31 @@ class Lesson:
         self.show_best_practices()
 
         input("\n[Press Enter for challenge...]")
+        self.hint_used = False
         success = self.challenge()
 
-        if success and progress and save_progress:
-            progress.complete_lesson(self.lesson_id, score=self.xp_reward)
+        if recording:
+            if success:
+                self._award(progress)
+            else:
+                progress.record_failed_attempt(self.lesson_id)
 
         return success
+
+    def _award(self, progress: GameProgress):
+        '''Give this lesson's reward, scaled by hints and earlier attempts'''
+        failed_before = progress.has_failed_before(self.lesson_id)
+        multiplier = reward_multiplier(self.hint_used, failed_before)
+        xp = int(self.xp_reward * multiplier + 0.5)
+        if not progress.lesson_earned(self.lesson_id):
+            reasons = []
+            if self.hint_used:
+                reasons.append("hint used")
+            if failed_before:
+                reasons.append("not first try")
+            note = f" ({', '.join(reasons)})" if reasons else " (first try, no hints!)"
+            print(f"\n⭐ Reward: {xp} of {self.xp_reward} XP{note}")
+        progress.complete_lesson(self.lesson_id, score=xp, rep=self.rep_reward)
 
 
 # ============================================================================
@@ -1100,7 +1389,7 @@ Question 1: What is Python?
   C) A spreadsheet application
   D) A web browser
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Python is a high-level, readable programming language.")
         else:
@@ -1113,7 +1402,7 @@ Question 2: Why is Python well-suited to beginners?
   C) It only runs on supercomputers
   D) It needs no logic
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Python's clear, readable syntax helps beginners.")
         else:
@@ -1126,7 +1415,7 @@ Question 3: What does it mean that Python is interpreted?
   C) It needs a human translator
   D) It cannot run programs
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! Interpreted code runs without a separate compile step.")
         else:
@@ -1356,7 +1645,7 @@ Question 1: Where should you download official Python?
   C) It is built into Microsoft Word
   D) You cannot download it
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Always get Python from python.org.")
         else:
@@ -1369,7 +1658,7 @@ Question 2: Which command checks your installed Python version?
   C) version python
   D) py.check
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! python --version reports the installed version.")
         else:
@@ -1382,7 +1671,7 @@ Question 3: On Windows, what should you enable so python works anywhere?
   C) Disable the firewall
   D) Nothing is needed
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("Correct! Adding Python to PATH makes it available in any terminal.")
         else:
@@ -1743,7 +2032,7 @@ Question 1: Which command changes the current directory?
   C) teleport
   D) jump
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("Correct! cd changes directory.")
         else:
@@ -1756,7 +2045,7 @@ Question 2: What does pwd display on macOS/Linux?
   C) The Python version
   D) The weather
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! pwd prints the working directory.")
         else:
@@ -1769,7 +2058,7 @@ Question 3: How do you run a Python file from the terminal?
   C) open file.py
   D) start->file
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! python file.py executes the script.")
         else:
@@ -2112,7 +2401,7 @@ Question 1: What file extension do Python files use?
   C) .python
   D) .exe
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Python files end in .py.")
         else:
@@ -2125,7 +2414,7 @@ Question 2: Which is a popular beginner-friendly Python editor/IDE?
   C) A calculator
   D) Paint
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("Correct! VS Code is a popular, friendly editor.")
         else:
@@ -2138,7 +2427,7 @@ Question 3: What does syntax highlighting do?
   C) Runs the code for you
   D) Translates code to French
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! Syntax highlighting colors code to improve readability.")
         else:
@@ -2453,7 +2742,7 @@ Question 1: Which function displays text on the screen?
   C) echo()
   D) display()
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! print() displays output.")
         else:
@@ -2466,7 +2755,7 @@ Question 2: How do you correctly print the word Hello?
   C) printHello
   D) say Hello
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Strings must be quoted: print('Hello').")
         else:
@@ -2479,7 +2768,7 @@ Question 3: What appears when you run print('Hi')?
   C) print(Hi)
   D) Nothing
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("Correct! print outputs the text without the quotes.")
         else:
@@ -2867,7 +3156,7 @@ Question 1: What is a traceback?
   C) A backup file
   D) A game level
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! A traceback shows where an error happened.")
         else:
@@ -2880,7 +3169,7 @@ Question 2: Calling prnt('hi') (a typo) raises which error?
   C) IndexError
   D) KeyError
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! An undefined name raises NameError.")
         else:
@@ -2893,7 +3182,7 @@ Question 3: In a traceback, which line is usually most useful?
   C) There is none
   D) A random middle line
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! The final line names the error type and message.")
         else:
@@ -3133,7 +3422,7 @@ Question 1: What surrounds a string passed to print?
   C) Square brackets
   D) Nothing
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("Correct! Strings are wrapped in quotes.")
         else:
@@ -3146,7 +3435,7 @@ Question 2: What does print('2' + '2') output?
   C) An error
   D) 2 + 2
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Adding two strings concatenates them: 22.")
         else:
@@ -3159,7 +3448,7 @@ Question 3: What does the print() function do?
   C) Deletes them
   D) Emails them
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! print displays its arguments.")
         else:
@@ -3409,7 +3698,7 @@ Question 1: Which is a VALID Python variable name?
   C) _private
   D) class
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("Correct! _private is valid; names may start with an underscore.")
         else:
@@ -3422,7 +3711,7 @@ Question 2: Why is class = 'Warrior' invalid?
   C) It uses a number
   D) It is actually valid
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! class is a reserved keyword.")
         else:
@@ -3435,7 +3724,7 @@ Question 3: What does = do in health = 100?
   C) Prints health
   D) Deletes health
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! = assigns the value on the right to the name on the left.")
         else:
@@ -3721,7 +4010,7 @@ Question 1: What type is the value 42?
   C) list
   D) bool
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Whole numbers are int.")
         else:
@@ -3734,7 +4023,7 @@ Question 2: What type is the value 'hello'?
   C) list
   D) bool
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Text in quotes is a str.")
         else:
@@ -3747,7 +4036,7 @@ Question 3: Which function reveals a value's type?
   C) kind()
   D) class()
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! type() returns the type of a value.")
         else:
@@ -4023,7 +4312,7 @@ Question 1: What does 7 // 2 evaluate to?
   C) 1
   D) 14
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! // is floor division: 7 // 2 == 3.")
         else:
@@ -4036,7 +4325,7 @@ Question 2: What does 7 % 2 (modulo) give?
   C) 3.5
   D) 0
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("Correct! % is the remainder: 7 % 2 == 1.")
         else:
@@ -4049,7 +4338,7 @@ Question 3: What does 2 ** 3 give?
   C) 5
   D) 23
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! ** is exponentiation: 2 ** 3 == 8.")
         else:
@@ -4455,7 +4744,7 @@ Question 1: Which of these creates a valid string?
   D) text = 'Hello"
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Strings must be enclosed in matching quotes.\n")
         else:
@@ -4469,7 +4758,7 @@ Question 2: What does 'ha' * 3 produce?
   D) 'ha ha ha'
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! * repeats strings.\n")
         else:
@@ -4483,7 +4772,7 @@ Question 3: What is name[0] if name = "Python"?
   D) Error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Index [0] is the first character.\n")
         else:
@@ -5038,7 +5327,7 @@ Question 1: What does "  Python  ".strip() return?
   D) "Python  "
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("✓ Correct! .strip() removes whitespace from both ends.\n")
         else:
@@ -5052,7 +5341,7 @@ Question 2: What does "hello,world,python".split(",") return?
   D) Error
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! .split(',') returns a list of strings.\n")
         else:
@@ -5066,7 +5355,7 @@ Question 3: What does "Hello".replace("l", "L") return?
   D) "HELLO"
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! .replace() replaces ALL occurrences.\n")
         else:
@@ -5080,7 +5369,7 @@ Question 4: How to check if filename ends with ".py"?
   D) Both A and C work!
         """)
 
-        q4 = input("Your answer (A/B/C/D): ").strip().upper()
+        q4 = self.ask_answer('D')
         if q4 == 'D':
             print("✓ Correct! Both methods work, but .endswith() is clearer.\n")
         else:
@@ -5563,7 +5852,7 @@ Question 1: What does input() return?
   D) A list
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! input() ALWAYS returns a string.\n")
         else:
@@ -5577,7 +5866,7 @@ Question 2: How to get a number from user?
   D) age = input(int("Age: "))
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Wrap input() with int() or float().\n")
         else:
@@ -5591,7 +5880,7 @@ Question 3: What's the BEST way to print formatted text?
   D) print("Hello %s!" % name)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! f-strings are the modern, readable way!\n")
         else:
@@ -6115,7 +6404,7 @@ Question 1: Which is a GOOD comment?
   D) x = x + 1  # This adds 1 to the variable x
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! It explains WHY, not WHAT.\n")
         else:
@@ -6129,7 +6418,7 @@ Question 2: What starts a single-line comment?
   D) --
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! # starts Python comments.\n")
         else:
@@ -6143,7 +6432,7 @@ Question 3: What are docstrings for?
   D) Debugging code
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Docstrings document functions/classes.\n")
         else:
@@ -6157,7 +6446,7 @@ Question 4: Which is self-documenting (needs NO comment)?
   D) result = value * rate
         """)
 
-        q4 = input("Your answer (A/B/C/D): ").strip().upper()
+        q4 = self.ask_answer('B')
         if q4 == 'B':
             print("✓ Correct! Clear variable names = no comment needed!\n")
         else:
@@ -6421,7 +6710,7 @@ Question 1: What is 10 + 5 * 2?
   D) 25
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Multiply first: 10 + 10 = 20\n")
         else:
@@ -6435,7 +6724,7 @@ Question 2: What is 17 % 5?
   D) 12
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! 17 ÷ 5 = 3 remainder 2\n")
         else:
@@ -6449,7 +6738,7 @@ Question 3: What is 2 ** 4?
   D) 24
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! 2^4 = 2*2*2*2 = 16\n")
         else:
@@ -6683,7 +6972,7 @@ Question 1: What is the result of 5 == 5?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Comparisons return True or False\n")
         else:
@@ -6697,7 +6986,7 @@ Question 2: Which checks if x is NOT equal to 10?
   D) x <> 10
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! != means 'not equal to'\n")
         else:
@@ -6711,7 +7000,7 @@ Question 3: What does 10 >= 10 return?
   D) Error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! >= includes equality!\n")
         else:
@@ -7078,7 +7367,7 @@ Question 1: What does int("42") return?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! int() converts string to integer 42\n")
         else:
@@ -7092,7 +7381,7 @@ Question 2: What does int(3.9) return?
   D) Error
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! int() TRUNCATES decimals, doesn't round!\n")
         else:
@@ -7106,7 +7395,7 @@ Question 3: What does bool("False") return?
   D) Error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Any non-empty string is True!\n")
         else:
@@ -7471,7 +7760,7 @@ Question 1: What's the output of: name = "Grixle"; print(f"Hello {name}")
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! F-strings evaluate variables inside {}\n")
         else:
@@ -7485,7 +7774,7 @@ Question 2: How to format price = 19.5 as "$19.50"?
   D) f"${price.2}"
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! :.2f formats to 2 decimal places\n")
         else:
@@ -7499,7 +7788,7 @@ Question 3: What makes f-strings better than + concatenation?
   D) All of the above
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('D')
         if q3 == 'D':
             print("✓ Correct! F-strings excel in speed, convenience, and clarity!\n")
         else:
@@ -7883,7 +8172,7 @@ Question 1: What does math.ceil(3.2) return?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C' or q1 == 'D':
             print("✓ Correct! ceil() rounds UP to next integer (returns 4)\n")
         else:
@@ -7897,7 +8186,7 @@ Question 2: Before using math.sqrt(), you must:
   D) install math module
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Must import math first!\n")
         else:
@@ -7911,7 +8200,7 @@ Question 3: What's the value of math.pi (approximately)?
   D) 9.81
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! π ≈ 3.14159...\n")
         else:
@@ -8307,7 +8596,7 @@ Question 1: What can random.randint(1, 6) return?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! randint includes BOTH endpoints!\n")
         else:
@@ -8321,7 +8610,7 @@ Question 2: What does random.choice([1, 2, 3]) do?
   D) Returns random.choice
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! choice() picks ONE random element!\n")
         else:
@@ -8335,7 +8624,7 @@ Question 3: What does random.shuffle(list) return?
   D) A random number
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! shuffle() modifies in-place, returns None!\n")
         else:
@@ -8719,7 +9008,7 @@ Question 1: What command reveals the Zen of Python?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'import this' reveals the Zen!\n")
         else:
@@ -8733,7 +9022,7 @@ Question 2: According to the Zen, what is better than ugly?
   D) Short
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! 'Beautiful is better than ugly'\n")
         else:
@@ -8748,7 +9037,7 @@ Question 3: Which is MORE Pythonic?
   D) Neither
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Readable, properly formatted code is Pythonic!\n")
         else:
@@ -9218,7 +9507,7 @@ Question 1: How many spaces should you indent in Python (PEP 8)?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! PEP 8 standard is 4 spaces!\n")
         else:
@@ -9232,7 +9521,7 @@ Question 2: What error occurs if you forget to indent after if?
   D) ValueError
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Missing indentation raises IndentationError!\n")
         else:
@@ -9246,7 +9535,7 @@ Question 3: Can you mix tabs and spaces in Python 3?
   D) Only in comments
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Python 3 prohibits mixing tabs and spaces!\n")
         else:
@@ -9666,7 +9955,7 @@ What is the index of "Diana"?
   D) 3
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'Diana' is at index 1 (second position)\n")
         else:
@@ -9680,7 +9969,7 @@ Question 2: How do you access the LAST item in a list named 'items'?
   D) items[0]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! items[-1] always gets the last item\n")
         else:
@@ -9694,7 +9983,7 @@ Question 3: What does len([10, 20, 30, 40]) return?
   D) 100
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! The list has 4 elements\n")
         else:
@@ -10142,7 +10431,7 @@ Question 1: What does this code output?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! append() adds [4,5] as ONE item: [1, 2, 3, [4, 5]]\n")
         else:
@@ -10156,7 +10445,7 @@ Question 2: What's the difference between remove() and pop()?
   D) pop() only works on numbers
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! remove(value) vs pop(index)\n")
         else:
@@ -10170,7 +10459,7 @@ Question 3: What does sort() return?
   D) True
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! sort() modifies in-place and returns None\n")
         else:
@@ -10597,7 +10886,7 @@ What does items[-2] return?
   D) 50
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! -2 is second from end: 40\n")
         else:
@@ -10611,7 +10900,7 @@ Question 2: For a list of length 5, what's the last valid positive index?
   D) 3
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Indices: 0,1,2,3,4. Last is length-1 = 4\n")
         else:
@@ -10626,7 +10915,7 @@ Question 3: Which will cause an IndexError?
   D) numbers[3]
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('D')
         if q3 == 'D':
             print("✓ Correct! Index 3 is out of range (only 0,1,2 exist)\n")
         else:
@@ -11071,7 +11360,7 @@ What does items[1:4] return?
   D) [2, 3, 4]
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! [1:4] gets indices 1,2,3 (stop is exclusive!)\n")
         else:
@@ -11085,7 +11374,7 @@ Question 2: How do you get the last 3 items of a list?
   D) items[:-3]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! items[-3:] gets last 3 items\n")
         else:
@@ -11099,7 +11388,7 @@ Question 3: What does [::-1] do?
   D) Copies the list
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Step of -1 reverses the list\n")
         else:
@@ -11544,7 +11833,7 @@ Question 1: What does [x * 2 for x in [1, 2, 3]] produce?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Multiplies each item by 2\n")
         else:
@@ -11558,7 +11847,7 @@ Question 2: What does [x for x in [1,2,3,4,5] if x > 3] produce?
   D) [3, 4, 5]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Filters to only values > 3\n")
         else:
@@ -11571,7 +11860,7 @@ Question 3: Which is better style?
   B) Using a regular for loop for complex logic
         """)
 
-        q3 = input("Your answer (A/B): ").strip().upper()
+        q3 = self.ask_answer('B', 'AB')
         if q3 == 'B':
             print("✓ Correct! Readability > brevity. Use loops for complex logic\n")
         else:
@@ -11993,7 +12282,7 @@ Question 1: How do you create a single-item tuple?
   D) tuple(5)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Need trailing comma: (5,)\n")
         else:
@@ -12007,7 +12296,7 @@ Question 2: What happens if you try: my_tuple[0] = 5?
   D) Deletes the tuple
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Tuples are immutable - can't modify\n")
         else:
@@ -12021,7 +12310,7 @@ Question 3: Which is better for storing coordinates?
   D) Neither, use strings
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Coordinates don't change - use immutable tuple\n")
         else:
@@ -12483,7 +12772,7 @@ Question 1: What does this code do?
   D) Deletes both variables
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Creates tuple (b, a) then unpacks - elegant swap!\n")
         else:
@@ -12498,7 +12787,7 @@ What type is 'rest'?
   D) Error
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! * unpacking creates a list\n")
         else:
@@ -12512,7 +12801,7 @@ Question 3: How many values can you unpack from (1, 2, 3)?
   D) Any number with *
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C' or q3 == 'D':
             print("✓ Acceptable! Exactly 3 normally, or variable with *\n")
         else:
@@ -12953,7 +13242,7 @@ Question 1: What does {1, 2, 2, 3, 3, 3} create?
   D) {1, 2, 3, 3}
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Sets remove duplicates automatically\n")
         else:
@@ -12967,7 +13256,7 @@ Question 2: How do you create an empty set?
   D) set([])
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C' or q2 == 'D':
             print("✓ Correct! {} creates empty dict, need set()\n")
         else:
@@ -12981,7 +13270,7 @@ Question 3: Can you do my_set[0]?
   D) Only for numeric sets
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Sets are unordered - no indexing!\n")
         else:
@@ -13458,7 +13747,7 @@ Question 1: Given A = {1,2,3} and B = {3,4,5}, what is A & B?
   D) {4, 5}
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Intersection (&) finds items in BOTH sets\n")
         else:
@@ -13472,7 +13761,7 @@ Question 2: Given A = {1,2,3} and B = {3,4,5}, what is A - B?
   D) {4, 5}
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! A - B gives items in A but not in B\n")
         else:
@@ -13486,7 +13775,7 @@ Question 3: Which operation gives you ALL items from both sets?
   D) symmetric difference (^)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Union (|) combines all items from both sets\n")
         else:
@@ -14113,7 +14402,7 @@ Question 1: How do you safely access a key that might not exist?
   D) dict.access(key)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! .get(key) returns None instead of raising KeyError\n")
         else:
@@ -14127,7 +14416,7 @@ Question 2: Which can be a dictionary key?
   D) {"a": 1} (dict)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Tuples are immutable and can be keys\n")
         else:
@@ -14141,7 +14430,7 @@ Question 3: What does user = {} create?
   D) Error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! {} creates empty dictionary (use set() for empty set)\n")
         else:
@@ -14773,7 +15062,7 @@ Question 1: What's the difference between .get() and .setdefault()?
   D) .setdefault() raises errors
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! .setdefault() adds key if missing, .get() just returns\n")
         else:
@@ -14787,7 +15076,7 @@ Question 2: What does .items() return?
   D) Dictionary copy
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! .items() returns view of (key, value) pairs\n")
         else:
@@ -14801,7 +15090,7 @@ Question 3: What happens with dict1.update(dict2)?
   D) Error if keys conflict
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! update() modifies dict1, dict2 values win conflicts\n")
         else:
@@ -15229,11 +15518,11 @@ BEST PRACTICES
 
 The intricate patterns condense into elegant, glowing comprehensions.
 
-Elder Willowbyte closes the ancient tome with satisfaction. "Perfect, Grixle!
-You've completed Act II - The Tome of Collections. You now command lists,
-tuples, sets, and dictionaries with full mastery.
+Elder Willowbyte marks the page and lets the tome fall open to its next
+chapter. "Perfect, Grixle! You can now build, transform, and filter whole
+dictionaries in a single expression.
 
-You've learned not just data structures, but the PHILOSOPHY of Python:
+You're learning not just data structures, but the PHILOSOPHY of Python:
 - Lists for order
 - Tuples for immutability
 - Sets for uniqueness
@@ -15242,9 +15531,11 @@ You've learned not just data structures, but the PHILOSOPHY of Python:
 With comprehensions, you write code that's both powerful and beautiful. This
 is the Python way - elegant, expressive, and effective!
 
-You are now ready for Act III: The Branching Paths - Control Flow!"
+But the Tome of Collections isn't finished with you yet. Real data rarely
+lives in one flat layer. Next, we descend into the Labyrinth of Data, where
+structures hide inside other structures!"
 
-XP Gained: +10 | Reputation: +10 | Achievement Unlocked: Data Structure Master
+XP Gained: +10 | Reputation: +10 | Skill Unlocked: Mapper's Shorthand
         """)
 
     def challenge(self) -> bool:
@@ -15253,9 +15544,9 @@ XP Gained: +10 | Reputation: +10 | Achievement Unlocked: Data Structure Master
                     CHALLENGE: THE COMPREHENSION GRANDMASTER
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte creates the final test - swirling dict comprehension patterns.
+Elder Willowbyte conjures swirling dict comprehension patterns in the air.
 
-"Complete Act II by proving your comprehension mastery!"
+"Prove the Mapper's Shorthand is truly yours!"
 
 Question 1: What does {x: x**2 for x in [1,2,3]} create?
   A) [1, 4, 9]
@@ -15264,7 +15555,7 @@ Question 1: What does {x: x**2 for x in [1,2,3]} create?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Creates dict mapping numbers to their squares\n")
         else:
@@ -15278,7 +15569,7 @@ Question 2: How do you invert a dict (swap keys and values)?
   D) reverse(dict)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Comprehension swaps key-value pairs\n")
         else:
@@ -15292,7 +15583,7 @@ Question 3: When should you use a loop instead of dict comprehension?
   D) Only for large dicts
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Readability trumps brevity - use loops for complex logic\n")
         else:
@@ -15301,25 +15592,21 @@ Question 3: When should you use a loop instead of dict comprehension?
         print("""
 ═══════════════════════════════════════════════════════════════════════════
 
-The tome bursts with brilliant light! All pages glow as one!
+The swirling patterns settle into the tome as a single glowing page!
 
-"MAGNIFICENT, GRIXLE! You have completed Act II: The Tome of Collections!
+"MAGNIFICENT, GRIXLE! The Mapper's Shorthand is yours!
 
-You now wield:
-  - Lists: Dynamic, ordered sequences
-  - Tuples: Immutable, safe data
-  - Sets: Unique, fast lookups
-  - Dictionaries: Powerful key-value mappings
-  - Comprehensions: Elegant data transformation
+You can now:
+  - Build a dictionary from any iterable in one line
+  - Transform keys and values as you go
+  - Filter entries with a condition
+  - Invert a mapping by swapping keys and values
+  - Choose a plain loop when it reads better
 
-You are no longer a novice. You are a MASTER OF DATA STRUCTURES!
+Half of the Tome of Collections lies behind you. Nested structures,
+copying, sorting and more still wait in its pages before Act II is done!"
 
-The path forward awaits. Act III: The Branching Paths will teach you to
-make decisions, control flow, and bring your programs to life!"
-
-[ACT II COMPLETE! +50 XP BONUS]
-[ACHIEVEMENT UNLOCKED: Data Structure Grandmaster]
-[NEW TITLE: Keeper of the Tome]
+[ACHIEVEMENT: Mapper's Shorthand]
         """)
 
         _correct = sum([q1 == 'B', q2 == 'B', q3 == 'B'])
@@ -15966,7 +16253,7 @@ Question 1: Given data = [{"x": [1, 2]}, {"x": [3, 4]}], what is data[1]["x"][0]
   D) {"x": [3, 4]}
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! data[1] gives second dict, ['x'] gets list [3,4], [0] gets 3\n")
         else:
@@ -15980,7 +16267,7 @@ Question 2: How to safely access nested dict d["a"]["b"]["c"] if keys might not 
   D) d["a", "b", "c"]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Chained .get() with empty dict defaults is cleanest approach\n")
         else:
@@ -15994,7 +16281,7 @@ Question 3: Why use copy.deepcopy() for nested structures?
   D) Regular copy doesn't work on dicts
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Shallow copy shares nested objects - only deepcopy fully duplicates\n")
         else:
@@ -16589,7 +16876,7 @@ Question 1: What does "a,b,c".split(",") return?
   D) {"a", "b", "c"}
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! split() returns a list of strings\n")
         else:
@@ -16603,7 +16890,7 @@ Question 2: What is the difference between find() and index()?
   D) They're the same
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! find() returns -1, index() raises ValueError if not found\n")
         else:
@@ -16617,7 +16904,7 @@ Question 3: How to remove extra whitespace from "  hello   world  "?
   D) text.split().join()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! split() removes all whitespace, join() adds single spaces\n")
         else:
@@ -17201,21 +17488,21 @@ Question 1: What does f"{3.14159:.2f}" produce?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! :.2f formats to 2 decimal places\n")
         else:
             print("✗ Incorrect. :.2f formats float to 2 decimal places: 3.14. Answer is B\n")
 
         print("""
-Question 2: How to right-align "hello" in 10 characters using f-string?
-  A) f"{hello:>10}"
-  B) f"{hello:<10}"
-  C) f"{hello:10>}"
-  D) f"{hello:^10}"
+Question 2: Given word = "hello", how do you right-align it in 10 characters?
+  A) f"{word:>10}"
+  B) f"{word:<10}"
+  C) f"{word:10>}"
+  D) f"{word:^10}"
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! :>10 means right-align with width 10\n")
         else:
@@ -17229,7 +17516,7 @@ Question 3: What is the recommended formatting method for Python 3.6+?
   D) str.Template
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! F-strings are modern, readable, and recommended\n")
         else:
@@ -17682,7 +17969,7 @@ Question 1: Given text = "Python", what does text[-2:] return?
   D) "ho"
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! text[-2:] gets last 2 characters: 'on'\n")
         else:
@@ -17696,7 +17983,7 @@ Question 2: How do you reverse a string named 'word'?
   D) word[-1:0]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! word[::-1] reverses the string with negative step\n")
         else:
@@ -17710,7 +17997,7 @@ Question 3: Given email = "user@example.com", how do you extract the domain?
   D) Both B and C
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('D')
         if q3 == 'D':
             print("✓ Correct! Both split and slicing work for extracting the domain\n")
         else:
@@ -18197,7 +18484,7 @@ Question 1: Which of these types is IMMUTABLE?
   D) set
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Tuples are immutable - they cannot be changed after creation\n")
         else:
@@ -18216,7 +18503,7 @@ What is list1?
   D) None
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! list2 references the SAME list as list1, so both change\n")
         else:
@@ -18230,7 +18517,7 @@ Question 3: Why can't you use a list as a dictionary key?
   D) Lists can't be compared
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Only immutable (hashable) types can be dict keys\n")
         else:
@@ -18769,7 +19056,7 @@ Question 1: What does copy = original.copy() create?
   D) Nothing
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! .copy() creates a shallow copy\n")
         else:
@@ -18788,7 +19075,7 @@ What is original[0]?
   D) None
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Shallow copy shares nested lists, so both change\n")
         else:
@@ -18802,7 +19089,7 @@ Question 3: When should you use copy.deepcopy()?
   D) Only for dictionaries
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use deepcopy for nested mutables that will be modified\n")
         else:
@@ -19351,7 +19638,7 @@ Question 1: What does this code output?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! enumerate(items, start=1) starts counting from 1\n")
         else:
@@ -19366,7 +19653,7 @@ What does list(zip(list1, list2)) return?
   D) [(1,'a'), (2,'b'), (3,None), (4,None)]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! zip() stops at the shortest iterable\n")
         else:
@@ -19380,7 +19667,7 @@ Question 3: What's the Pythonic way to iterate with both index and value?
   D) for i, item in zip(range(len(items)), items): print(i, item)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! enumerate() is the Pythonic way to get index and value\n")
         else:
@@ -19900,7 +20187,7 @@ Question 1: What does this code do?
   D) Deletes both variables
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Creates tuple (b, a), then unpacks to swap elegantly\n")
         else:
@@ -19915,7 +20202,7 @@ What is the value and type of 'rest'?
   D) Error
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! * captures remaining items as a list\n")
         else:
@@ -19929,7 +20216,7 @@ Question 3: What happens with: a, b = [1, 2, 3]
   D) a=[1, 2], b=3
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Must have matching counts without * operator\n")
         else:
@@ -20685,7 +20972,7 @@ Question 1: What does Counter(['a','b','a','c','a','b'])['a'] return?
   D) ['a', 'a', 'a']
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Counter counts occurrences: 'a' appears 3 times\n")
         else:
@@ -20699,7 +20986,7 @@ Question 2: What's the main advantage of deque over list for queue operations?
   D) Allows duplicate values
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! deque has O(1) operations on both ends vs list's O(n)\n")
         else:
@@ -20713,7 +21000,7 @@ Question 3: How do you create a defaultdict that returns empty list for missing 
   D) defaultdict('list')
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Pass the function itself: defaultdict(list)\n")
         else:
@@ -21168,7 +21455,7 @@ Question 1: What is the result of this code?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! sort() modifies in-place and returns None\n")
         else:
@@ -21182,7 +21469,7 @@ Question 2: How do you sort strings case-insensitively?
   D) sorted(strings, reverse=True)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! key=str.lower converts each string to lowercase for comparison\n")
         else:
@@ -21198,7 +21485,7 @@ What sorts by score (highest first), then by name?
   D) players.sort(key=lambda x: x[1], reverse=True)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Negate score for descending, name stays ascending\n")
         else:
@@ -21617,14 +21904,14 @@ Elder Willowbyte conjures three magical puzzles.
 
 "Prove your mastery of filtering, young druid!"
 
-Question 1: What does filter(None, [0, 1, '', 'a', False, True]) return?
+Question 1: What does list(filter(None, [0, 1, '', 'a', False, True])) return?
   A) [0, 1, '', 'a', False, True]
   B) [1, 'a', True]
   C) [0, '', False]
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! filter(None, ...) removes all falsy values (0, '', False)\n")
         else:
@@ -21638,7 +21925,7 @@ Question 2: Which is the most Pythonic way to filter even numbers?
   D) [filter(lambda x: x % 2 == 0, numbers)]
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! List comprehensions are more Pythonic for simple filtering\n")
         else:
@@ -21654,7 +21941,7 @@ How do you filter items where x > 2?
   D) filter(items, lambda i: i["x"] > 2)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Access dictionary value with i['x'] in lambda\n")
         else:
@@ -22129,7 +22416,7 @@ Question 1: What does list(map(len, ["cat", "elephant", "dog"])) return?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("✓ Correct! map(len, ...) applies len() to each string\n")
         else:
@@ -22143,7 +22430,7 @@ Question 2: How do you add corresponding elements from two lists?
   D) map(lambda x: x + x, list1 + list2)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Lambda takes two args to add corresponding elements\n")
         else:
@@ -22157,7 +22444,7 @@ Question 3: What's the Pythonic way to square numbers from [1, 2, 3, 4]?
   D) Both A and B work, but B is more Pythonic
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('D')
         if q3 == 'D':
             print("✓ Correct! Both work, but list comprehensions are more Pythonic!\n")
         else:
@@ -22795,7 +23082,7 @@ Question 1: What does this expression evaluate to?
   D) False
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Comparison operators return boolean True or False. 10 is greater than 5, so True\n")
         else:
@@ -22809,7 +23096,7 @@ Question 2: Which of these values is FALSY (evaluates to False)?
   D) True
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! The integer 0 is falsy. Non-empty strings, lists, and True are truthy\n")
         else:
@@ -22826,7 +23113,7 @@ Question 3: What is the value of 'result'?
   D) False
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! 75 >= 50 is True, so result stores True\n")
         else:
@@ -23409,7 +23696,7 @@ Question 1: What happens if the condition is False?
   D) Prints False
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! If the condition is False, the entire indented block is skipped\n")
         else:
@@ -23427,7 +23714,7 @@ Question 2: What is required at the end of an if statement line?
   D) A period .
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! The colon : is required after the condition\n")
         else:
@@ -23445,7 +23732,7 @@ Question 3: How many spaces should you indent the code block?
   D) 8 spaces
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! PEP 8 standard is 4 spaces for indentation\n")
         else:
@@ -24021,7 +24308,7 @@ Question 1: How many code blocks execute in an if/else statement?
   D) It depends on x
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Exactly ONE block executes - either if block OR else block\n")
         else:
@@ -24041,7 +24328,7 @@ Question 2: What's wrong with this code?
   D) Nothing is wrong
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! else never takes a condition. It catches everything else automatically\n")
         else:
@@ -24056,7 +24343,7 @@ Question 3: When should you use if/else instead of just if?
   D) Never, if is always better
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Use if/else when you need to do something for both True and False\n")
         else:
@@ -24675,7 +24962,7 @@ Question 1: What is the output of this code?
   D) A B C
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 85 >= 90 is False, 85 >= 80 is True. Prints 'B' and stops.\n")
         else:
@@ -24698,7 +24985,7 @@ Question 2: How many messages print?
   D) 3
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('D')
         if q2 == 'D':
             print("✓ Correct! These are three SEPARATE if statements, not elif. All three conditions are True, so all three print.\n")
         else:
@@ -24714,7 +25001,7 @@ Question 3: What should the FIRST condition be for a grade calculator?
   D) if score >= 90:
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('D')
         if q3 == 'D':
             print("✓ Correct! Start with most specific (highest score). Check 90+ first for A grade.\n")
         else:
@@ -25292,7 +25579,7 @@ Question 1: What is the result?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! has_key is True, but door_locked is True, so 'not door_locked' is False. True and False = False\n")
         else:
@@ -25308,7 +25595,7 @@ Question 2: How many conditions need to be True?
   D) None
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! 'or' returns True if AT LEAST ONE condition is True. Even one True is enough.\n")
         else:
@@ -25326,7 +25613,7 @@ Question 3: What's wrong with this code?
   D) Missing parentheses
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Must check x against each value: 'x == 1 or x == 2 or x == 3'. The original always evaluates to True because 2 and 3 are truthy!\n")
         else:
@@ -25890,7 +26177,7 @@ Question 1: What does this check?
   D) score is greater than 0
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! '<=' means 'less than or equal', so this checks 0 <= score AND score <= 100 (inclusive range)\n")
         else:
@@ -25905,7 +26192,7 @@ Question 2: When should you use 'is' instead of '=='?
   D) Comparing lists
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Use 'is None' for None checks. Use '==' for numbers, strings, and lists.\n")
         else:
@@ -25925,7 +26212,7 @@ Question 3: What is the result?
   D) None
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! This checks 'x < y AND y > z' → '10 < 20 AND 20 > 15' → True AND True → True\n")
         else:
@@ -26536,7 +26823,7 @@ Question 1: What is the result?
   D) None
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("✓ Correct! 'bow' is NOT in inventory, so 'bow' not in inventory is True, executes first block.\n")
         else:
@@ -26554,7 +26841,7 @@ Question 2: For dictionaries, what does 'in' check by default?
   D) Neither
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! For dictionaries, 'in' checks KEYS by default. Use .values() to check values.\n")
         else:
@@ -26569,7 +26856,7 @@ Question 3: What's the most efficient collection type for frequent membership te
   D) Dictionary keys
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('CD')
         if q3 in ['C', 'D']:
             print("✓ Correct! Sets (and dict keys, which are implemented as sets) offer O(1) membership testing vs O(n) for lists/tuples.\n")
         else:
@@ -26589,7 +26876,7 @@ These operators make your code cleaner and more Pythonic. Use them well!"
 [LESSON COMPLETE +10 XP]
         """)
 
-        _correct = sum([q1 == 'A', q2 == 'B'])
+        _correct = sum([q1 == 'A', q2 == 'B', q3 in ('C', 'D')])
         return _correct >= 2
 
 
@@ -27142,7 +27429,7 @@ Question 1: What is the result?
   D) None
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Two separate lists with same values. They're equal (==) but not the same object (is). Answer: False\n")
         else:
@@ -27157,7 +27444,7 @@ Question 2: What's the correct way to check for None?
   D) Both A and B are equally good
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! ALWAYS use 'is None' for None checks. This is the Pythonic way (PEP 8).\n")
         else:
@@ -27172,7 +27459,7 @@ Question 3: When should you use 'is' instead of '=='?
   D) Comparing list contents
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use 'is' for None checks. For numbers, strings, and comparing values, always use '=='.\n")
         else:
@@ -27874,7 +28161,7 @@ Question 1: What does range(5) generate?
   D) 1, 2, 3, 4
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! range(5) generates 0, 1, 2, 3, 4. It starts at 0 and stops BEFORE 5.\n")
         else:
@@ -27894,7 +28181,7 @@ Question 2: What's printed?
   D) Error
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Loop prints each item on a new line: a, b, c (each on separate lines).\n")
         else:
@@ -27909,7 +28196,7 @@ Question 3: What's the best way to iterate when you need both index and value?
   D) for i in items: print(i)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! enumerate(items) gives both index and value in Pythonic way.\n")
         else:
@@ -28663,7 +28950,7 @@ Question 1: What numbers does range(1, 5) generate?
   D) 2, 3, 4, 5
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("✓ Correct! range(1, 5) generates 1, 2, 3, 4. Stops BEFORE 5.\n")
         else:
@@ -28678,7 +28965,7 @@ Question 2: How do you count backwards from 10 to 1?
   D) range(-10, -1)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! range(10, 0, -1) generates 10, 9, 8, ..., 1. Need negative step to count down.\n")
         else:
@@ -28693,7 +28980,7 @@ Question 3: What's the advantage of range() over creating a list?
   D) It can handle negative numbers
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! range() generates numbers on-demand, doesn't store them all in memory.\n")
         else:
@@ -29350,7 +29637,7 @@ Question 1: When is the condition in a while loop checked?
   D) Only at the end
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Condition is checked BEFORE each iteration (including the first).\n")
         else:
@@ -29365,7 +29652,7 @@ Question 2: What causes an infinite loop?
   D) Using break statement
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Infinite loop occurs when condition never becomes False.\n")
         else:
@@ -29380,7 +29667,7 @@ Question 3: When should you prefer while over for?
   D) When using range()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use while when iteration count is unknown, like input validation or game loops.\n")
         else:
@@ -30118,7 +30405,7 @@ Question 1: What does break do?
   D) Pauses the loop temporarily
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! break exits the current loop immediately.\n")
         else:
@@ -30133,7 +30420,7 @@ Question 2: In nested loops, what does break exit?
   D) Whichever loop you specify
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! break only exits the innermost loop. Need flags or other logic to exit outer loops.\n")
         else:
@@ -30148,7 +30435,7 @@ Question 3: What's a good use case for break?
   D) Making code run faster in all cases
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! break is perfect for search - stop as soon as you find what you're looking for.\n")
         else:
@@ -30971,7 +31258,7 @@ Question 1: What does continue do in a loop?
   D) Pauses the loop temporarily
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! continue skips the rest of the current iteration and jumps to the next one.\n")
         else:
@@ -30986,7 +31273,7 @@ Question 2: What's the difference between continue and break?
   D) continue is faster than break
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! continue skips to next iteration, break exits the loop entirely.\n")
         else:
@@ -31001,7 +31288,7 @@ Question 3: What's a good use case for continue?
   D) Creating infinite loops
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! continue is perfect for filtering - skip unwanted items, process the rest.\n")
         else:
@@ -31731,7 +32018,7 @@ Question 1: When does the else clause of a for loop execute?
   D) Only if the loop is empty
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! else executes only if loop completes normally without break.\n")
         else:
@@ -31746,7 +32033,7 @@ Question 2: Does continue prevent the else clause from executing?
   D) continue and else are unrelated
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Only break prevents else. continue just skips iterations but loop still completes.\n")
         else:
@@ -31761,7 +32048,7 @@ Question 3: What's the best use case for loop...else?
   D) Making loops run faster
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! loop...else is perfect for search: found (break) vs not found (else).\n")
         else:
@@ -32577,7 +32864,7 @@ Question 1: How many times does the inner loop body execute total?
   D) 20 times
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('D')
         if q1 == 'D':
             print("✓ Correct! Inner executes 4 × 5 = 20 times total (outer × inner).\n")
         else:
@@ -32592,7 +32879,7 @@ Question 2: In nested loops, what does break in the inner loop do?
   D) Skips to next inner iteration
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! break only exits the innermost loop it's in, not outer loops.\n")
         else:
@@ -32607,7 +32894,7 @@ Question 3: What's a common use case for nested loops?
   D) Replacing while loops
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Nested loops are perfect for 2D data: grids, tables, matrices, coordinates.\n")
         else:
@@ -33182,7 +33469,7 @@ Question 1: What is the correct syntax for the ternary operator?
   D) value1 or value2 if condition
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Ternary syntax: value_if_true if condition else value_if_false\n")
         else:
@@ -33197,7 +33484,7 @@ Question 2: When should you use ternary operator vs if/else?
   D) Use ternary only for numbers
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Use ternary for simple cases, if/else for complex logic and readability.\n")
         else:
@@ -33212,7 +33499,7 @@ Question 3: Should you nest ternary operators?
   D) Only nest up to 2 levels deep
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Never nest ternaries - they become unreadable. Use if/elif/else instead.\n")
         else:
@@ -33892,7 +34179,7 @@ Question 1: What Python version introduced match/case?
   D) Python 3.11
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! match/case was introduced in Python 3.10.\n")
         else:
@@ -33907,7 +34194,7 @@ Question 2: What does the _ wildcard pattern do in match/case?
   D) Skips the match statement
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! _ is the wildcard that matches everything (like else in if/elif/else).\n")
         else:
@@ -33922,7 +34209,7 @@ Question 3: What makes match/case more powerful than if/elif/else?
   D) It's easier to type
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! match/case can destructure data and match complex patterns, not just check conditions.\n")
         else:
@@ -34688,7 +34975,7 @@ Question 1: Which initial value should you use for a product accumulator?
   D) None
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Product accumulator starts at 1 (0 would make everything 0!).\n")
         else:
@@ -34703,7 +34990,7 @@ Question 2: What pattern would you use to build a list of items that meet a cond
   D) Filter
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('D')
         if q2 == 'D':
             print("✓ Correct! Filter pattern collects items that meet a condition into a new list.\n")
         else:
@@ -34718,7 +35005,7 @@ Question 3: In the finder pattern, what should you do when you find the target i
   D) Transform the item
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Finder pattern uses break to exit once first match is found (efficiency!).\n")
         else:
@@ -35491,7 +35778,7 @@ Question 1: Why should you ALWAYS validate user input?
   D) It's optional - only validate sometimes
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Users make mistakes - programs must handle bad input gracefully without crashing.\n")
         else:
@@ -35506,7 +35793,7 @@ Question 2: What's the purpose of try/except in input validation?
   D) To make programs crash safely
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! try/except catches ValueError from int()/float() when input can't be converted.\n")
         else:
@@ -35521,7 +35808,7 @@ Question 3: What pattern is best for validation loops?
   D) Never use loops for validation
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! while True + break is the standard pattern for validation loops.\n")
         else:
@@ -36302,7 +36589,7 @@ Question 1: What is the correct syntax to define a function called 'heal'?
   D) func heal:
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Use 'def' keyword followed by name, parentheses, and colon\n")
         else:
@@ -36317,7 +36604,7 @@ Question 2: How do you execute/call a function named 'save_game'?
   D) run save_game()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Call functions with parentheses: save_game()\n")
         else:
@@ -36332,7 +36619,7 @@ Question 3: What principle states 'write code once, use many times'?
   D) YAGNI (You Aren't Gonna Need It)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! DRY principle: Don't Repeat Yourself - use functions for reusable code\n")
         else:
@@ -36963,7 +37250,7 @@ Question 1: What's the correct way to define a function with two parameters?
   D) def calculate x, y:
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Parameters are separated by commas in parentheses\n")
         else:
@@ -36978,7 +37265,7 @@ Question 2: When you call greet("Grixle"), what is "Grixle"?
   D) A variable
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Values passed when calling are called arguments\n")
         else:
@@ -36993,7 +37280,7 @@ Question 3: Given def divide(a, b):, what does divide(10, 2) calculate?
   D) It's an error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Order matters: first argument (10) → first parameter (a)\n")
         else:
@@ -37681,7 +37968,7 @@ Question 1: What does this function return?
   D) Error
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Without 'return', function returns None (even though calculation happens)\n")
         else:
@@ -37701,7 +37988,7 @@ Question 2: What happens after 'return' executes?
   D) Neither print executes
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! return exits function immediately - code after never runs\n")
         else:
@@ -37716,7 +38003,7 @@ Question 3: What's the difference between return and print?
   D) print is faster
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! print displays for humans, return gives value to code\n")
         else:
@@ -38382,7 +38669,7 @@ Question 1: What's the correct syntax for a function with a default parameter?
   D) def greet(name default "Bob"):
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Use = sign: def greet(name='Bob'):\n")
         else:
@@ -38397,7 +38684,7 @@ Question 2: Which is WRONG?
   D) def func(x, y=5, z=10):
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Required parameters must come before defaults\n")
         else:
@@ -38412,7 +38699,7 @@ Question 3: Why should you avoid def add_item(item, inventory=[])?
   D) It will cause an infinite loop
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Mutable defaults are shared - use None instead\n")
         else:
@@ -39064,7 +39351,7 @@ Question 1: Which function call is VALID?
   D) attack(25, target="Goblin", "Sword")
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Positional arguments must come before keyword arguments\n")
         else:
@@ -39079,7 +39366,7 @@ Question 2: What's a key benefit of keyword arguments?
   D) They are required by Python
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Keywords make code readable and self-documenting\n")
         else:
@@ -39094,7 +39381,7 @@ Question 3: Given def func(a, b=2, c=3), which is valid?
   D) func(1, c=5, 2)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Positional (1) first, then keyword (c=5)\n")
         else:
@@ -39788,7 +40075,7 @@ Question 1: What does *args capture?
   D) The first argument
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! *args captures positional arguments as a tuple\n")
         else:
@@ -39803,7 +40090,7 @@ Question 2: What's the correct order?
   D) def func(**kwargs, required, *args):
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Order: required, then *args, then **kwargs\n")
         else:
@@ -39818,7 +40105,7 @@ Question 3: How do you unpack a list into function arguments?
   D) func(unpack my_list)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use * to unpack list/tuple into positional arguments\n")
         else:
@@ -40700,7 +40987,7 @@ Question 1: What is the correct way to write a docstring?
   D) def func(): docstring = "Docstring"
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Docstrings use triple quotes: '''Docstring'''\n")
         else:
@@ -40715,7 +41002,7 @@ Question 2: Where does a docstring go?
   D) In a separate file
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Docstring is first statement after def line\n")
         else:
@@ -40730,7 +41017,7 @@ Question 3: How do you access a function's docstring?
   D) function.doc()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use function.__doc__ to access docstring\n")
         else:
@@ -41460,7 +41747,7 @@ Question 1: What happens here?
   D) UnboundLocalError
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Functions can READ global variables without 'global' keyword\n")
         else:
@@ -41480,7 +41767,7 @@ Question 2: What's wrong with this?
   D) count must be initialized inside function
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Need 'global count' to modify global variable\n")
         else:
@@ -41495,7 +41782,7 @@ Question 3: What does LEGB stand for?
   D) Loop, Enclosing, Global, Boolean
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! LEGB: Local, Enclosing, Global, Built-in\n")
         else:
@@ -42187,7 +42474,7 @@ Question 1: Which is a valid lambda function?
   D) def lambda x: x * 2
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Lambda syntax: lambda x: x * 2 (no return keyword)\n")
         else:
@@ -42202,7 +42489,7 @@ Question 2: What can lambda functions contain?
   D) Try/except blocks
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Lambdas can only contain a single expression\n")
         else:
@@ -42217,7 +42504,7 @@ Question 3: When should you use lambda instead of def?
   D) When you need docstrings
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use lambdas for simple, one-time operations\n")
         else:
@@ -43120,7 +43407,7 @@ Question 1: What's the correct way to pass a function to map()?
   D) map(double(x), numbers)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Pass function without parentheses: map(double, numbers)\n")
         else:
@@ -43135,7 +43422,7 @@ Question 2: What does filter() do?
   D) Sorts items by a key function
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! filter() keeps items where function returns True\n")
         else:
@@ -43150,7 +43437,7 @@ Question 3: Where must you import reduce() from?
   D) from collections import reduce
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! reduce() must be imported from functools\n")
         else:
@@ -43862,7 +44149,7 @@ Question 1: What is a base case?
   D) The recursive call with largest argument
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Base case is when recursion stops\n")
         else:
@@ -43877,7 +44164,7 @@ Question 2: What happens without a base case?
   D) Python automatically adds one
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! No base case causes infinite recursion\n")
         else:
@@ -43892,7 +44179,7 @@ Question 3: What should factorial(0) return?
   D) None
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! 0! = 1 (mathematical definition)\n")
         else:
@@ -44793,7 +45080,7 @@ Question 1: What does @decorator syntax do?
   D) Deletes the original function
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! @decorator wraps the function\n")
         else:
@@ -44808,7 +45095,7 @@ Question 2: Why use @functools.wraps?
   D) Allows multiple decorators
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! @wraps preserves __name__, __doc__, etc.\n")
         else:
@@ -44823,7 +45110,7 @@ Question 3: When does decorator code execute?
   D) When program ends
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Decorators execute at definition time\n")
         else:
@@ -45745,7 +46032,7 @@ Question 1: What is a closure?
   D) A function that returns None
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Closures capture enclosing scope variables\n")
         else:
@@ -45760,7 +46047,7 @@ Question 2: When should you use 'nonlocal'?
   D) To delete variables
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! nonlocal modifies enclosing scope variables\n")
         else:
@@ -45775,7 +46062,7 @@ Question 3: What's the late binding problem?
   D) Functions can't access outer variables
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Late binding means all closures share same variable\n")
         else:
@@ -46536,7 +46823,7 @@ Question 1: What makes a function pure?
   D) It's short and simple
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Pure = deterministic + no side effects\n")
         else:
@@ -46551,7 +46838,7 @@ Question 2: Which is a side effect?
   D) Performing calculations
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! print() is I/O - a side effect\n")
         else:
@@ -46566,7 +46853,7 @@ Question 3: Why are pure functions easier to test?
   D) They use less memory
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Predictable behavior makes testing simple\n")
         else:
@@ -47335,7 +47622,7 @@ Question 1: What do type hints do at runtime?
   D) Automatically convert types
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Type hints are documentation, not runtime enforcement\n")
         else:
@@ -47350,7 +47637,7 @@ Question 2: What does Optional[int] mean?
   D) Integer with default value
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Optional[int] means int or None\n")
         else:
@@ -47365,7 +47652,7 @@ Question 3: How do you check type hints for errors?
   D) Type hints can't be checked
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use mypy or similar type checkers\n")
         else:
@@ -48175,7 +48462,7 @@ Question 1: What does 'r' mode do in open()?
   D) Deletes file
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'r' mode reads from existing file\n")
         else:
@@ -48190,7 +48477,7 @@ Question 2: What must you do after opening a file?
   D) Nothing
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Always close files with file.close()\n")
         else:
@@ -48205,7 +48492,7 @@ Question 3: Which method reads one line at a time?
   D) readall()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! readline() reads one line at a time\n")
         else:
@@ -48901,7 +49188,7 @@ Question 1: What does 'w' mode do to existing files?
   D) Creates backup first
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! 'w' mode overwrites existing content\n")
         else:
@@ -48916,7 +49203,7 @@ Question 2: Which mode safely adds to existing files?
   D) 'x' mode
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! 'a' mode appends without destroying\n")
         else:
@@ -48931,7 +49218,7 @@ Question 3: Does write() add newlines automatically?
   D) Only at end of file
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Must add '\\n' yourself\n")
         else:
@@ -49644,7 +49931,7 @@ Question 1: What happens to files opened with 'with'?
   D) They close after 60 seconds
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'with' automatically closes files\n")
         else:
@@ -49659,7 +49946,7 @@ Question 2: Does 'with' close files even if error occurs?
   D) Depends on error type
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! 'with' guarantees cleanup even on errors\n")
         else:
@@ -49674,7 +49961,7 @@ Question 3: Can you use file outside 'with' block?
   D) Depends on mode
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! File closed outside 'with', raises error if used\n")
         else:
@@ -50477,7 +50764,7 @@ Question 1: What does csv.DictReader() return for each row?
   D) A string
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! DictReader returns dictionaries with headers as keys\n")
         else:
@@ -50492,7 +50779,7 @@ Question 2: What parameter prevents blank rows in CSV files on Windows?
   D) mode='w'
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! newline='' prevents blank row issues\n")
         else:
@@ -50507,7 +50794,7 @@ Question 3: What type are CSV values when read?
   D) Always floats
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! CSV data is always strings, must convert manually\n")
         else:
@@ -51281,7 +51568,7 @@ Question 1: Which function reads JSON from a file?
   D) json.load()
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('D')
         if q1 == 'D':
             print("✓ Correct! json.load() reads from files\n")
         else:
@@ -51296,7 +51583,7 @@ Question 2: What parameter makes JSON files human-readable?
   D) spacing=4
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! indent=4 creates readable JSON\n")
         else:
@@ -51311,7 +51598,7 @@ Question 3: What happens to Python True in JSON?
   D) Raises error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Python True becomes JSON true (lowercase)\n")
         else:
@@ -52089,7 +52376,7 @@ Question 1: How do you join paths in pathlib?
   D) path1 & path2
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Use / operator to join paths\n")
         else:
@@ -52104,7 +52391,7 @@ Question 2: Which method checks if a path is a file?
   D) .check_file()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! .is_file() checks if path is a file\n")
         else:
@@ -52119,7 +52406,7 @@ Question 3: What does .glob('*.json') do?
   D) Converts files to JSON
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! .glob() finds files matching pattern\n")
         else:
@@ -52974,7 +53261,7 @@ Question 1: What happens if you use bare except (except:)?
   D) It only catches TypeError
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Bare except catches EVERYTHING, even Ctrl+C\n")
         else:
@@ -52989,7 +53276,7 @@ Question 2: How do you access the exception error message?
   D) get_exception()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Use 'as e' to capture exception object\n")
         else:
@@ -53004,7 +53291,7 @@ Question 3: What exception does int("abc") raise?
   D) SyntaxError
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Invalid literal for int() raises ValueError\n")
         else:
@@ -53903,7 +54190,7 @@ Question 1: When does the else block run?
   D) Before the try block
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! else runs only if try succeeds\n")
         else:
@@ -53918,7 +54205,7 @@ Question 2: When does the finally block run?
   D) Only if else runs
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! finally ALWAYS runs\n")
         else:
@@ -53933,7 +54220,7 @@ Question 3: What's the correct exception order?
   D) Order doesn't matter
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Specific exceptions before broad ones\n")
         else:
@@ -54713,7 +55000,7 @@ Question 1: How do you create a custom exception?
   D) exception MyError:
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Inherit from Exception class\n")
         else:
@@ -54728,7 +55015,7 @@ Question 2: When should you raise an exception?
   D) Always, to be safe
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Raise for exceptional cases\n")
         else:
@@ -54743,7 +55030,7 @@ Question 3: What makes a good error message?
   D) No message needed
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Include context and helpful information\n")
         else:
@@ -55767,7 +56054,7 @@ Question 1: What's the difference between import math and from math import sqrt?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! import needs prefix, from import doesn't\n")
         else:
@@ -55783,7 +56070,7 @@ Question 2: When does if __name__ == "__main__": code run?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Only runs when file executed directly\n")
         else:
@@ -55799,7 +56086,7 @@ Question 3: What's wrong with from module import *?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Star imports hide what's imported\n")
         else:
@@ -56938,7 +57225,7 @@ Elder Willowbyte presents three scroll writing scenarios.
 
 "Show me you can craft your own scrolls!"
 
-Question 1: What makes a directory a Python module?
+Question 1: What turns a directory of modules into a regular Python package?
 
   A) Adding __init__.py file
   B) Special folder icon
@@ -56947,7 +57234,7 @@ Question 1: What makes a directory a Python module?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('A')
         if q1 == 'A':
             print("✓ Correct! __init__.py makes directory a package\n")
         else:
@@ -56963,7 +57250,7 @@ Question 2: What should go in if __name__ == "__main__" block?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Test and demo code only\n")
         else:
@@ -56979,7 +57266,7 @@ Question 3: How do you avoid circular imports?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Restructure to avoid mutual imports\n")
         else:
@@ -57985,7 +58272,7 @@ Question 1: What makes a directory a Python package?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! __init__.py makes directory a package\n")
         else:
@@ -58001,7 +58288,7 @@ Question 2: How do you import from a subpackage?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('D')
         if q2 == 'D':
             print("✓ Correct! All import patterns work\n")
         else:
@@ -58017,7 +58304,7 @@ Question 3: What's a package best practice?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Keep hierarchies shallow\n")
         else:
@@ -58859,7 +59146,7 @@ type appears in a list?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! collections.Counter is perfect for counting\n")
         else:
@@ -58876,7 +59163,7 @@ manually concatenating paths with slashes?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! os.path.join() handles OS-specific path separators\n")
         else:
@@ -58893,7 +59180,7 @@ collections data structure is best?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! deque with maxlen automatically keeps only N items\n")
         else:
@@ -59472,7 +59759,7 @@ requirements.txt?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! pip install -r requirements.txt installs from file\n")
         else:
@@ -59489,7 +59776,7 @@ requirements.txt for production?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Exact versions ensure reproducible environments\n")
         else:
@@ -59506,7 +59793,7 @@ Question 3: What's the main problem with installing packages globally
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Global installs cause version conflicts between projects\n")
         else:
@@ -60167,7 +60454,7 @@ Question 1: What command creates a virtual environment named 'venv'?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! python -m venv venv creates virtual environment\n")
         else:
@@ -60183,7 +60470,7 @@ Question 2: Why should you add venv/ to .gitignore?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! venv is large and platform-specific, share requirements.txt instead\n")
         else:
@@ -60200,7 +60487,7 @@ correct setup order?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Create venv, activate it, THEN install requirements\n")
         else:
@@ -60922,7 +61209,7 @@ Question 1: What mode should you use to read a binary file?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'rb' opens file for reading in binary mode\n")
         else:
@@ -60938,7 +61225,7 @@ Question 2: Why should you NEVER unpickle data from untrusted sources?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! pickle.load() can execute code - major security risk!\n")
         else:
@@ -60954,7 +61241,7 @@ Question 3: What does the struct module do?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! struct converts between Python values and binary data\n")
         else:
@@ -61623,7 +61910,7 @@ Question 1: What's the cross-platform way to build file paths?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! os.path.join() works on all platforms\n")
         else:
@@ -61639,7 +61926,7 @@ Question 2: What does os.walk() do?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! os.walk() recursively explores directory structures\n")
         else:
@@ -61655,7 +61942,7 @@ Question 3: Why is pathlib recommended over os.path?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! pathlib offers modern, intuitive path handling\n")
         else:
@@ -62403,7 +62690,7 @@ Question 1: Why should you separate data from code?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Separating data from code makes changes easier\n")
         else:
@@ -62419,7 +62706,7 @@ Question 2: What's the purpose of __main__.py in a package?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! __main__.py is the entry point for package execution\n")
         else:
@@ -62435,7 +62722,7 @@ Question 3: In a large game project, which organization is better?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Separating by functionality makes code maintainable\n")
         else:
@@ -63390,7 +63677,7 @@ Question 1: Why should a production save system include backups?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Backups enable recovery from corruption and mistakes\n")
         else:
@@ -63406,7 +63693,7 @@ Question 2: What should you do when loading a save file?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Always validate saves before using them\n")
         else:
@@ -63422,7 +63709,7 @@ Question 3: What's the purpose of versioning save files?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Versioning enables backward compatibility and migration\n")
         else:
@@ -64443,7 +64730,7 @@ Question 1: What is the purpose of __init__ in a class?
   D) To define class variables
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! __init__ initializes new instances\n")
         else:
@@ -64458,7 +64745,7 @@ Question 2: What must be the first parameter of instance methods?
   D) instance
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! 'self' is always the first parameter\n")
         else:
@@ -64473,7 +64760,7 @@ Question 3: How do you create an instance of class Player?
   D) create Player()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use ClassName() to create instance\n")
         else:
@@ -65394,7 +65681,7 @@ Question 1: How do you create an instance attribute in __init__?
   D) instance.attribute = value
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Use self.attribute = value\n")
         else:
@@ -65409,7 +65696,7 @@ Question 2: If you modify one instance's attribute, what happens to other instan
   D) Depends on attribute type
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Each instance has independent attributes\n")
         else:
@@ -65424,7 +65711,7 @@ Question 3: What happens if you forget 'self.' when setting an attribute in __in
   D) Raises error
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Without self., it's just a local variable\n")
         else:
@@ -66516,7 +66803,7 @@ Question 1: What must be the first parameter of an instance method?
   D) instance
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Instance methods always have self first\n")
         else:
@@ -66531,7 +66818,7 @@ Question 2: How do you call an instance method?
   D) method.obj()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Use obj.method() to call instance methods\n")
         else:
@@ -66546,7 +66833,7 @@ Question 3: How do methods access instance attributes?
   D) obj.attribute
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Methods use self.attribute to access attributes\n")
         else:
@@ -67470,7 +67757,7 @@ Question 1: Where are class attributes defined?
   D) In a separate file
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Class attributes are in class body, outside methods\n")
         else:
@@ -67485,7 +67772,7 @@ Question 2: What happens if you modify a class attribute via instance (self.attr
   D) Deletes the class attribute
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Creates instance attr that shadows class attr\n")
         else:
@@ -67500,7 +67787,7 @@ Question 3: Why should you avoid mutable class attributes (lists, dicts)?
   D) They can't be modified
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Mutable class attrs are shared unexpectedly\n")
         else:
@@ -68328,7 +68615,7 @@ Question 1: What method does print(obj) call?
   D) __format__()
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! print() calls __str__()\n")
         else:
@@ -68343,7 +68630,7 @@ Question 2: What must __str__ and __repr__ return?
   D) Any type
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Both must return a string\n")
         else:
@@ -68358,7 +68645,7 @@ Question 3: What's the main difference between __str__ and __repr__?
   D) __repr__ can't be used with print()
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! __str__ for users, __repr__ for developers\n")
         else:
@@ -69413,7 +69700,7 @@ Question 1: What does super().__init__() do in a child class?
   D) Creates a copy of the parent
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! super().__init__() calls parent's __init__\n")
         else:
@@ -69428,7 +69715,7 @@ Question 2: If class Dog(Animal), what is the relationship?
   D) They are the same class
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Dog inherits from Animal (Dog is child)\n")
         else:
@@ -69443,7 +69730,7 @@ Question 3: Why use isinstance(obj, Class) instead of type(obj) == Class?
   D) They're exactly the same
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! isinstance() considers inheritance hierarchy\n")
         else:
@@ -70333,7 +70620,7 @@ Question 1: What is polymorphism?
   D) Overloading functions with different parameters
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Polymorphism is different types responding to same method\n")
         else:
@@ -70348,7 +70635,7 @@ Question 2: What is duck typing?
   D) Type checking before calling methods
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Duck typing trusts behavior, not type\n")
         else:
@@ -70363,7 +70650,7 @@ Question 3: What's the BEST way to write polymorphic code?
   D) Check class name as string
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Trust objects and use duck typing\n")
         else:
@@ -71202,7 +71489,7 @@ Question 1: What does the underscore in _attribute signify?
   D) The attribute is public
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Single underscore is a convention, not enforcement\n")
         else:
@@ -71217,7 +71504,7 @@ Question 2: What happens with __attribute (double underscore)?
   D) Attribute is hidden completely
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Double underscore triggers name mangling\n")
         else:
@@ -71232,7 +71519,7 @@ Question 3: Why use encapsulation?
   D) To make code longer
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Encapsulation protects data and ensures validity\n")
         else:
@@ -72029,7 +72316,7 @@ Question 1: What does @property do?
   D) Makes method faster
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! @property makes methods look like attributes\n")
         else:
@@ -72044,7 +72331,7 @@ Question 2: How do you make a property read-only?
   D) Set property to None
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! No setter means read-only\n")
         else:
@@ -72059,7 +72346,7 @@ Question 3: What's the main benefit of using properties?
   D) Automatically saves to database
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Properties provide control with clean syntax\n")
         else:
@@ -73148,7 +73435,7 @@ Question 1: What does the __len__ method enable?
   D) Equality comparison
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! __len__ enables len() function\n")
         else:
@@ -73163,7 +73450,7 @@ Question 2: What must __contains__ return?
   D) Any type
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! __contains__ must return bool\n")
         else:
@@ -73178,7 +73465,7 @@ Question 3: What exception should __getitem__ raise for invalid index?
   D) KeyError
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Raise IndexError for invalid index\n")
         else:
@@ -73979,7 +74266,7 @@ Question 1: Which method implements the + operator?
   D) __positive__
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! __add__ implements +\n")
         else:
@@ -73994,7 +74281,7 @@ Question 2: What should __add__ return if it can't handle the type?
   D) Raise TypeError
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Return NotImplemented for unsupported types\n")
         else:
@@ -74009,7 +74296,7 @@ Question 3: Which method enables 'scalar * vector' if __mul__ handles 'vector * 
   D) __swap__
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! __rmul__ handles reversed multiplication\n")
         else:
@@ -74769,7 +75056,7 @@ Question 1: Which method is called when entering a 'with' block?
   D) __open__
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! __enter__ is called when entering 'with'\n")
         else:
@@ -74784,7 +75071,7 @@ Question 2: What should __enter__ usually return?
   D) The class name
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! __enter__ typically returns self\n")
         else:
@@ -74799,7 +75086,7 @@ Question 3: When does __exit__ run?
   D) Only if explicitly called
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! __exit__ ALWAYS runs, even on exception\n")
         else:
@@ -75537,7 +75824,7 @@ Question 1: Which relationship should use composition?
   D) Mage IS-A Character
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! HAS-A relationships use composition\n")
         else:
@@ -75552,7 +75839,7 @@ Question 2: What is the main advantage of composition over inheritance?
   D) Simpler syntax
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Composition provides flexibility and loose coupling\n")
         else:
@@ -75567,7 +75854,7 @@ Question 3: What is delegation in composition?
   D) Deleting objects
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Delegation forwards operations to contained objects\n")
         else:
@@ -76343,7 +76630,7 @@ Question 1: What happens if you try to instantiate an abstract base class?
   D) Creates empty object
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Cannot instantiate abstract classes\n")
         else:
@@ -76358,7 +76645,7 @@ Question 2: What decorator marks a method as abstract?
   D) @interface
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Use @abstractmethod decorator\n")
         else:
@@ -76373,7 +76660,7 @@ Question 3: What happens if a subclass doesn't implement all abstract methods?
   D) Warning is printed
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! TypeError if abstract methods not implemented\n")
         else:
@@ -77126,7 +77413,7 @@ Question 1: What is the first parameter of a class method?
   D) No parameter
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Class methods use 'cls' as first parameter\n")
         else:
@@ -77141,7 +77428,7 @@ Question 2: When should you use @classmethod instead of @staticmethod?
   D) Never, they're the same
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Use @classmethod for factory methods\n")
         else:
@@ -77156,7 +77443,7 @@ Question 3: What can static methods NOT access?
   D) Local variables
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Static methods cannot access instance attributes\n")
         else:
@@ -77971,7 +78258,7 @@ Question 1: What does the @dataclass decorator automatically generate?
   D) Only __repr__
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Dataclass generates __init__, __repr__, and __eq__\n")
         else:
@@ -77986,7 +78273,7 @@ Question 2: How do you handle mutable defaults (lists, dicts) in dataclasses?
   D) items = []
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Use field(default_factory=list) for mutable defaults\n")
         else:
@@ -78001,7 +78288,7 @@ Question 3: What does frozen=True do in a dataclass?
   D) Disables __eq__
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! frozen=True makes instances immutable\n")
         else:
@@ -78778,7 +79065,7 @@ Question 1: What happens if you try to modify a NamedTuple field?
   D) It prints a warning
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! NamedTuples are immutable - raises AttributeError\n")
         else:
@@ -78793,7 +79080,7 @@ Question 2: Which method creates a new NamedTuple with some fields changed?
   D) .set()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Use ._replace() to create modified copy\n")
         else:
@@ -78808,7 +79095,7 @@ Question 3: What's a key advantage of NamedTuples over regular tuples?
   D) They use less memory
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! NamedTuples provide named access (obj.x vs obj[0])\n")
         else:
@@ -79436,7 +79723,7 @@ Question 1: What is the primary benefit of using __slots__?
   D) Automatic garbage collection
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! __slots__ eliminates __dict__ overhead\n")
         else:
@@ -79452,7 +79739,7 @@ with __slots__ defined?
   D) It adds to the class, affecting all instances
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! __slots__ prevents dynamic attribute addition\n")
         else:
@@ -79468,7 +79755,7 @@ restrictions in a child class?
   D) You cannot use __slots__ with inheritance
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Child class __slots__ extends parent __slots__\n")
         else:
@@ -79483,7 +79770,7 @@ Question 4: Which scenario is BEST for using __slots__?
   D) A class that frequently serializes to JSON
         """)
 
-        q4 = input("Your answer (A/B/C/D): ").strip().upper()
+        q4 = self.ask_answer('B')
         if q4 == 'B':
             print("✓ Correct! __slots__ shines with many instances\n")
         else:
@@ -80269,7 +80556,7 @@ Question 1: What is the primary purpose of mixins?
   D) To optimize memory usage
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Mixins provide reusable behavior\n")
         else:
@@ -80284,7 +80571,7 @@ Question 2: In 'class C(A, B, Base)', which class is checked first by MRO?
   D) C
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('D')
         if q2 == 'D':
             print("✓ Correct! C is checked first (self), then A, B, Base\n")
         else:
@@ -80299,7 +80586,7 @@ Question 3: What naming convention is used for mixin classes?
   D) mixin_name
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use 'Mixin' suffix (SerializableMixin)\n")
         else:
@@ -81236,7 +81523,7 @@ Question 1: Which SOLID principle states "a class should have only one reason to
   D) Dependency Inversion Principle
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Single Responsibility Principle\n")
         else:
@@ -81251,7 +81538,7 @@ Question 2: What's the best relationship for "A Character HAS-A Stats object"?
   D) Abstract base class
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Composition for HAS-A relationships\n")
         else:
@@ -81266,7 +81553,7 @@ Question 3: In 'class Player(Mixin1, Mixin2, Character)', what's the MRO order a
   D) Character, Mixin1, Mixin2
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! MRO goes left to right: Mixin1, Mixin2, Character\n")
         else:
@@ -81281,7 +81568,7 @@ Question 4: What makes abstract base classes useful?
   D) They replace inheritance
         """)
 
-        q4 = input("Your answer (A/B/C/D): ").strip().upper()
+        q4 = self.ask_answer('B')
         if q4 == 'B':
             print("✓ Correct! ABCs enforce contracts with @abstractmethod\n")
         else:
@@ -81296,7 +81583,7 @@ Question 5: Which is TRUE about the complete entity system?
   D) Private attributes should never be used
         """)
 
-        q5 = input("Your answer (A/B/C/D): ").strip().upper()
+        q5 = self.ask_answer('C')
         if q5 == 'C':
             print("✓ Correct! Polymorphism enables shared interfaces\n")
         else:
@@ -81933,7 +82220,7 @@ Question 1: What is the worst-case time complexity of linear search?
   D) O(n^2)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Linear search is O(n) worst-case\n")
         else:
@@ -81948,7 +82235,7 @@ Question 2: When should you use linear search over binary search?
   D) Never - binary search is always better
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Linear search works on unsorted data\n")
         else:
@@ -81963,7 +82250,7 @@ Question 3: What should linear search return if element is not found?
   D) Return the list length
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Return -1 or None to indicate not found\n")
         else:
@@ -82689,7 +82976,7 @@ Question 1: What is the time complexity of binary search?
   D) O(1)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Binary search is O(log n)\n")
         else:
@@ -82704,7 +82991,7 @@ Question 2: What requirement must data meet for binary search?
   D) Data must be large
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Binary search requires sorted data\n")
         else:
@@ -82719,7 +83006,7 @@ Question 3: How many comparisons to find element in sorted list of 1000?
   D) ~1
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! log₂(1000) ≈ 10 comparisons\n")
         else:
@@ -83326,7 +83613,7 @@ Question 1: What is the worst-case time complexity of bubble sort?
   D) O(log n)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Bubble sort is O(n^2) worst-case\n")
         else:
@@ -83341,7 +83628,7 @@ Question 2: When is bubble sort with flag optimization most effective?
   D) On random data
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Flag optimization helps nearly-sorted data\n")
         else:
@@ -83356,7 +83643,7 @@ Question 3: What does 'stable' mean for a sorting algorithm?
   D) Always O(n) time
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Stable sort preserves order of equal elements\n")
         else:
@@ -83971,7 +84258,7 @@ Question 1: How many swaps does selection sort make in worst-case?
   D) n/2 (n divided by 2)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Selection sort always makes exactly n-1 swaps\n")
         else:
@@ -83986,7 +84273,7 @@ Question 2: What is the primary advantage of selection sort over bubble sort?
   D) It doesn't require sorting
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Selection sort minimizes swaps\n")
         else:
@@ -84001,7 +84288,7 @@ Question 3: Which portion grows with each pass in selection sort?
   D) Neither - elements stay in place
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! The sorted portion grows at the left\n")
         else:
@@ -84573,7 +84860,7 @@ Question 1: What is the best-case time complexity of insertion sort?
   D) O(1)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! O(n) when data is already sorted\n")
         else:
@@ -84588,7 +84875,7 @@ Question 2: Which operation is central to insertion sort?
   D) Comparing halves
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Shifting creates space, then inserting fills it\n")
         else:
@@ -84603,7 +84890,7 @@ Question 3: When is insertion sort preferred over bubble sort?
   D) Never - bubble sort is always better
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Insertion sort excels on nearly-sorted small data\n")
         else:
@@ -85115,20 +85402,17 @@ Quicksort is SUPREME because:
   - In-place variants require only O(log n) extra space
   - Universally used: Most production sorts use quicksort variants
 
-You now understand the COMPLETE SORTING ARSENAL:
+Your SORTING ARSENAL grows:
   - Linear/Binary Search for finding elements
   - Bubble Sort for learning (simplicity > speed)
   - Selection Sort for guarantees (always O(n^2))
   - Insertion Sort for nearly-sorted data
   - Quicksort for general-purpose speed
 
-Act VII is complete! You've mastered algorithms - the power to solve
-problems efficiently and elegantly! The Algorithmic Arena has transformed
-you from novice to master!
-
-But your journey continues, young one. There are graph algorithms, dynamic
-programming, and advanced techniques awaiting. For now, bask in the glory
-of understanding the algorithms that power the digital world!"
+But the Algorithmic Arena has more to teach! Quicksort is swift on average,
+yet its worst case still lurks. Next you'll meet MERGE SORT, another
+divide-and-conquer sort that stays O(n log n) whatever the input. Beyond it
+wait Big O, recursion patterns, dynamic programming, and greedy algorithms!"
 
 XP Gained: +10 | Reputation: +5
         """)
@@ -85139,7 +85423,7 @@ XP Gained: +10 | Reputation: +5
                   CHALLENGE: SWIFT PARTITION TRIAL
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte manifests a final challenge of three crystalline trials.
+Elder Willowbyte manifests three crystalline trials.
 
 "Show me you can partition swiftly and sort with power!"
 
@@ -85151,7 +85435,7 @@ Question 1: What is quicksort's average time complexity?
   D) O(log n)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! O(n log n) average with good pivot selection\n")
         else:
@@ -85166,7 +85450,7 @@ Question 2: What is the purpose of partitioning in quicksort?
   D) To find the median
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Partitioning divides problem into smaller subproblems\n")
         else:
@@ -85181,7 +85465,7 @@ Question 3: Which pivot strategy best avoids worst-case complexity?
   D) Always choose largest element
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Randomization prevents worst-case adversarial input\n")
         else:
@@ -85193,30 +85477,23 @@ Question 3: Which pivot strategy best avoids worst-case complexity?
 The crystalline trials shatter perfectly, their fragments partitioning and
 reorganizing into a glowing mandala of perfect order!
 
-"MAGNIFICENT! You've MASTERED QUICKSORT and all of Act VII! You wield the
-power of divide-and-conquer sorting! You understand partitioning, pivot
-selection, recursion, and why O(n log n) dominates for real-world problems!
+"MAGNIFICENT! You've MASTERED QUICKSORT! You wield the power of
+divide-and-conquer sorting! You understand partitioning, pivot selection,
+recursion, and why O(n log n) dominates for real-world problems!
 
-You've conquered:
+You've conquered so far:
   - Linear Search: The foundation
   - Binary Search: Divide and conquer for searching
   - Bubble Sort: Simple but slow
   - Selection Sort: Guaranteed consistent
   - Insertion Sort: Adaptive and elegant
-  - Quicksort: The ultimate general-purpose sort
+  - Quicksort: Swift general-purpose sorting
 
-You now understand ALGORITHMS - the heart of computer science! From the
-ancient linear search to the modern quicksort, you've mastered the
-techniques that power civilization's digital infrastructure!
-
-The Algorithmic Arena stands as a monument to your achievements. Go forth,
-young Grixle, and apply these algorithms to create games, systems, and
-software that amazes all who encounter it!
-
-The power of algorithms is yours to command!"
+Catch your breath, young Grixle, but don't leave the arena yet. Merge sort
+waits in the next hall, and the Algorithmic Arena holds many more trials
+before Act VII is complete!"
 
 [LESSON COMPLETE +10 XP]
-[ACT VII COMPLETE +50 XP]
         """)
 
         _correct = sum([q1 == 'C', q2 == 'B', q3 == 'C'])
@@ -85819,7 +86096,7 @@ Question 1: What is the time complexity of merge sort in worst case?
   D) O(log n)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Merge sort is O(n log n) worst-case\n")
         else:
@@ -85834,7 +86111,7 @@ Question 2: What is the space complexity of merge sort?
   D) O(n^2)
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Merge sort requires O(n) temporary space\n")
         else:
@@ -85849,7 +86126,7 @@ Question 3: Why is merge sort considered stable?
   D) It's always faster than quicksort
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Stability means equal elements keep original order\n")
         else:
@@ -86439,7 +86716,7 @@ Question 1: How many operations for O(n^2) with n=1000?
   D) ~10
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! O(n^2) with n=1000 = 1000*1000 = 1,000,000\n")
         else:
@@ -86454,7 +86731,7 @@ Question 2: What is O(log n) for n=1,000,000?
   D) ~1,000
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! log₂(1,000,000) ≈ 20 operations\n")
         else:
@@ -86469,7 +86746,7 @@ Question 3: Comparing O(n) vs O(n^2) - which is faster as n grows?
   D) They're the same
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! O(n) dominates O(n^2) at large scales\n")
         else:
@@ -87098,7 +87375,7 @@ Question 1: What is the BASE CASE in recursion?
   D) The return value of function
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Base case is the stopping condition\n")
         else:
@@ -87113,7 +87390,7 @@ Question 2: What happens if you call a recursive function without base case?
   D) Function becomes iterative
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! No base case = infinite recursion = crash\n")
         else:
@@ -87128,7 +87405,7 @@ Question 3: What is the call stack in recursion?
   D) The maximum depth allowed
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Call stack tracks nested function calls\n")
         else:
@@ -87713,7 +87990,7 @@ Question 1: What does memoization do in dynamic programming?
   D) Converts recursion to iteration
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Memoization stores results to avoid recomputation\n")
         else:
@@ -87728,7 +88005,7 @@ Question 2: What two conditions must exist for DP to work?
   D) Functions and loops
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! DP requires overlapping subproblems and optimal structure\n")
         else:
@@ -87743,7 +88020,7 @@ Question 3: What is the time complexity of naive Fibonacci vs memoized?
   D) O(n) vs O(n^2)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Naive O(2^n), memoized O(n)\n")
         else:
@@ -88376,7 +88653,7 @@ Question 1: What is the key principle of greedy algorithms?
   D) Store results in table
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Greedy makes locally optimal choices\n")
         else:
@@ -88391,7 +88668,7 @@ Question 2: For activity selection, what should you sort by?
   D) Alphabetically
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Sort by finish time for activity selection\n")
         else:
@@ -88406,7 +88683,7 @@ Question 3: When does greedy algorithm fail to give optimal solution?
   D) Coin change with US coins
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! Greedy fails on 0/1 knapsack, need DP\n")
         else:
@@ -89252,8 +89529,8 @@ Skills Mastered:
     - Complexity analysis
     - Algorithm combination
 
-Total XP from Act VII: +120
-Total Reputation: +60
+Total XP from Act VII: up to +315
+Total Reputation: +160
 
 You are now ready to enter ACT VIII: THE PROFESSIONAL'S FORGE, where you
 will master professional software engineering tools and practices!
@@ -89287,7 +89564,7 @@ Question 1: You need to search a list of 1,000,000 items repeatedly.
   D) Use quick sort before each search
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Hash table gives O(1) lookup for repeated searches\n")
         else:
@@ -89303,7 +89580,7 @@ Question 2: You need to find the top 10 items from 1,000,000 items.
   D) Use dynamic programming
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Heap gives O(n log k) where k=10, better than O(n log n) sort\n")
         else:
@@ -89319,7 +89596,7 @@ Question 3: You need to optimize resource allocation in a game.
   D) Use brute force for correctness
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Verify greedy works; if not, use DP\n")
         else:
@@ -90003,7 +90280,7 @@ Question 1: What is the purpose of the staging area?
   D) To push code to the remote server
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Staging area lets you choose what goes in next commit\n")
         else:
@@ -90018,7 +90295,7 @@ Question 2: What command creates a permanent snapshot of staged changes?
   D) git log
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! git commit creates permanent snapshots\n")
         else:
@@ -90033,7 +90310,7 @@ Question 3: What should you NEVER commit to version control?
   D) Documentation files
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Never commit secrets - use .gitignore\n")
         else:
@@ -90625,7 +90902,7 @@ Question 1: Why should developers use feature branches?
   D) To bypass code review
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Branches enable team parallel development\n")
         else:
@@ -90640,7 +90917,7 @@ Question 2: How do you combine changes from a feature branch to main?
   D) Push to remote server
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! git merge combines branches safely\n")
         else:
@@ -90655,7 +90932,7 @@ Question 3: What causes a merge conflict?
   D) Branches existing too long
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Conflicts happen when same lines differ\n")
         else:
@@ -91375,7 +91652,7 @@ Question 1: What's the correct order for basic GitHub workflow?
   D) Add → Commit → Clone → Push
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Pull first to sync, then add/commit/push\n")
         else:
@@ -91390,7 +91667,7 @@ Question 2: What does 'git push -u origin main' do?
   D) Deletes the main branch
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! -u sets upstream so future pushes remember destination\n")
         else:
@@ -91405,7 +91682,7 @@ Question 3: Why should you never commit API keys to GitHub?
   D) Git doesn't support secret files
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Bots scan public commits for secrets constantly\n")
         else:
@@ -92164,7 +92441,7 @@ Question 1: What's the correct command to create a virtual environment?
   D) git init venv
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! python -m venv <name> creates virtual environment\n")
         else:
@@ -92179,7 +92456,7 @@ Question 2: What should you put in .gitignore for virtual environments?
   D) README.md
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Never commit venv/ - regenerate from requirements.txt\n")
         else:
@@ -92194,7 +92471,7 @@ Question 3: How do you install dependencies from requirements.txt?
   D) pip freeze requirements.txt
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! pip install -r requirements.txt installs dependencies\n")
         else:
@@ -92895,7 +93172,7 @@ Question 1: How should test functions be named?
   D) Must be all uppercase
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Test functions must start with test_ for discovery\n")
         else:
@@ -92910,7 +93187,7 @@ Question 2: What does assert do when condition is False?
   D) Continues to next test
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! assert fails test when condition is False\n")
         else:
@@ -92925,7 +93202,7 @@ Question 3: How do you test that code raises an exception?
   D) @pytest.exception decorator
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use with pytest.raises(ExceptionType) context manager\n")
         else:
@@ -93822,7 +94099,7 @@ Question 1: What is the purpose of pytest fixtures?
   D) To skip failing tests
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Fixtures provide reusable test setup shared across tests\n")
         else:
@@ -93837,7 +94114,7 @@ Question 2: What does @pytest.mark.parametrize do?
   D) Creates test fixtures
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Parametrize runs one test with multiple inputs\n")
         else:
@@ -93852,7 +94129,7 @@ Question 3: What does code coverage measure?
   D) How many bugs tests find
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Coverage measures % of code executed by tests\n")
         else:
@@ -94576,7 +94853,7 @@ Question 1: What does this traceback tell you?
   D) Line 42 should be deleted
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Player is a dict, not an object with .strength\n")
         else:
@@ -94595,7 +94872,7 @@ Question 2: What's the bug in this code?
   D) No bug
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Should add XP first, then check for level up\n")
         else:
@@ -94610,7 +94887,7 @@ Question 3: Best way to debug a function returning wrong value?
   D) Hope it fixes itself
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Print debugging reveals wrong calculations\n")
         else:
@@ -95274,7 +95551,7 @@ Question 1: What pdb command executes the next line WITHOUT entering functions?
   D) r (return)
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'n' steps over function calls\n")
         else:
@@ -95289,7 +95566,7 @@ Question 2: How do you print a variable 'damage' in pdb?
   D) damage
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! 'p damage' prints the variable\n")
         else:
@@ -95304,7 +95581,7 @@ Question 3: What does pdb.post_mortem() do?
   D) Sends error reports
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! post_mortem debugs at crash point\n")
         else:
@@ -95984,7 +96261,7 @@ Question 1: Which log level for "Player leveled up to 10"?
   D) ERROR
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! INFO for significant normal events\n")
         else:
@@ -96001,7 +96278,7 @@ Question 2: What's wrong with this code?
   D) Missing logger name
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Avoid logging in tight loops\n")
         else:
@@ -96016,7 +96293,7 @@ Question 3: What does RotatingFileHandler do?
   D) Encrypts log files
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Rotation prevents infinite log file growth\n")
         else:
@@ -96691,7 +96968,7 @@ Question 1: Which is correct PEP 8 naming?
   D) def CALCULATE_DAMAGE():
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Functions use snake_case\n")
         else:
@@ -96706,7 +96983,7 @@ Question 2: How many spaces for indentation in Python?
   D) 1 tab
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! PEP 8 requires 4 spaces\n")
         else:
@@ -96721,7 +96998,7 @@ Question 3: Which naming convention for classes?
   D) UPPER_CASE
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Classes use PascalCase\n")
         else:
@@ -97531,7 +97808,7 @@ Question 1: Which tool provides opinionated, zero-configuration formatting?
   D) mypy
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! black is the uncompromising formatter\n")
         else:
@@ -97546,7 +97823,7 @@ Question 2: What does mypy check?
   D) Security vulnerabilities
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! mypy is a static type checker\n")
         else:
@@ -97561,7 +97838,7 @@ Question 3: What do pre-commit hooks do?
   D) Generate documentation
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("✓ Correct! pre-commit runs checks before committing\n")
         else:
@@ -98437,7 +98714,7 @@ Question 1: What is the correct syntax for a Python docstring?
   D) // This is a docstring
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Triple double quotes for docstrings\n")
         else:
@@ -98452,7 +98729,7 @@ Question 2: Which tool generates documentation websites from docstrings?
   D) mypy
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Sphinx generates documentation sites\n")
         else:
@@ -98467,7 +98744,7 @@ Question 3: What should comments explain?
   D) Who wrote the code
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Comments explain why, not what\n")
         else:
@@ -99273,7 +99550,7 @@ Question 1: What does TypeVar enable?
   D) Performance optimization
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! TypeVar enables generics\n")
         else:
@@ -99288,7 +99565,7 @@ Question 2: What does Protocol provide?
   D) Error handling
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Protocol enables structural subtyping\n")
         else:
@@ -99303,7 +99580,7 @@ Question 3: What does @overload do?
   D) Enables inheritance
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! @overload documents type signatures\n")
         else:
@@ -99951,7 +100228,7 @@ Question 1: What is the modern standard for Python packaging configuration?
   D) package.json
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! pyproject.toml is the modern standard\n")
         else:
@@ -99966,7 +100243,7 @@ Question 2: What does semantic versioning format look like?
   D) Build.Number
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Semantic versioning is MAJOR.MINOR.PATCH\n")
         else:
@@ -99981,7 +100258,7 @@ Question 3: Where should you test package uploads before PyPI?
   D) Local installation only
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Always test on TestPyPI first\n")
         else:
@@ -100899,7 +101176,7 @@ Question 1: What is the golden rule of optimization?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Always measure before optimizing\n")
         else:
@@ -100915,7 +101192,7 @@ Question 2: Which tool is best for timing small code snippets?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! timeit is designed for accurate snippet timing\n")
         else:
@@ -100931,7 +101208,7 @@ Question 3: What is a bottleneck in performance profiling?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Bottleneck is where most time is spent\n")
         else:
@@ -101621,7 +101898,7 @@ Question 1: What's most important in code review feedback?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Constructive feedback improves code and relationships\n")
         else:
@@ -101637,7 +101914,7 @@ Question 2: How should you respond when a reviewer suggests changes?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Professional discussion leads to best solutions\n")
         else:
@@ -101653,7 +101930,7 @@ Question 3: What makes a Pull Request easier to review?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Small, focused PRs are much easier to review\n")
         else:
@@ -102485,7 +102762,7 @@ Question 1: What is the primary goal of refactoring?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Refactoring improves structure, not behavior\n")
         else:
@@ -102501,7 +102778,7 @@ Question 2: What should you have before refactoring?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Tests verify behavior stays unchanged\n")
         else:
@@ -102517,7 +102794,7 @@ Question 3: What does DRY stand for?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Don't Repeat Yourself - avoid duplication\n")
         else:
@@ -103322,7 +103599,7 @@ Question 1: Which pattern ensures only one instance of a class exists?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Singleton ensures single instance\n")
         else:
@@ -103338,7 +103615,7 @@ Question 2: Which pattern lets you choose an algorithm at runtime?
 
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Strategy pattern swaps algorithms at runtime\n")
         else:
@@ -103354,7 +103631,7 @@ Question 3: When should you use design patterns?
 
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Use patterns when they fit the problem\n")
         else:
@@ -104029,7 +104306,7 @@ Question 1: Which pattern matches valid player names (letters/numbers only, 3-15
   D) r'[a-z]{3,15}'
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Need ^ and $ to match entire string, both cases\n")
         else:
@@ -104044,7 +104321,7 @@ Question 2: What does re.search() do differently than re.match()?
   D) Compiles the pattern first
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! search() finds pattern anywhere, match() only at start\n")
         else:
@@ -104059,7 +104336,7 @@ Question 3: What does r'\\d+' match?
   D) Any whitespace
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! \\d = digit, + = one or more\n")
         else:
@@ -104766,7 +105043,7 @@ Question 1: What's the difference between positional and optional arguments?
   D) Both B and typically A
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('D')
         if q1 == 'D':
             print("✓ Correct! Optional args use --, positional are usually required\n")
         else:
@@ -104781,7 +105058,7 @@ Question 2: How do you create a boolean flag that's False by default?
   D) is_flag=True
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! action='store_true' creates a flag\n")
         else:
@@ -104796,7 +105073,7 @@ Question 3: What does parse_args() return?
   D) A string
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! Returns Namespace with attributes for each argument\n")
         else:
@@ -105579,7 +105856,7 @@ Question 1: What's the best place to store API keys and passwords?
   D) In comments in the code
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! Environment variables keep secrets out of code/repo\n")
         else:
@@ -105594,7 +105871,7 @@ Question 2: In a config hierarchy, which has highest priority?
   D) Command-line arguments
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('D')
         if q2 == 'D':
             print("✓ Correct! CLI args override everything (most specific)\n")
         else:
@@ -105609,7 +105886,7 @@ Question 3: How do you get an environment variable with a default in Python?
   D) env.get(key, default)
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! os.getenv(key, default) returns default if missing\n")
         else:
@@ -106333,7 +106610,7 @@ Question 1: When should you use multiprocessing instead of threading?
   D) Always use multiprocessing
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Multiprocessing for CPU-bound, threading for I/O\n")
         else:
@@ -106348,7 +106625,7 @@ Question 2: Why must you use 'if __name__ == \"__main__\":' with multiprocessing
   D) It's optional
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Prevents spawn issues on Windows\n")
         else:
@@ -106363,7 +106640,7 @@ Question 3: What does Pool.map() do?
   D) Creates a process pool manager
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! map() applies function to iterable in parallel\n")
         else:
@@ -107266,7 +107543,7 @@ Question 1: What do you need to prevent race conditions?
   D) Global variables
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Locks prevent race conditions\n")
         else:
@@ -107281,7 +107558,7 @@ Question 2: When is threading most effective?
   D) Mathematical algorithms
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Threading excels at I/O-bound tasks\n")
         else:
@@ -107296,7 +107573,7 @@ Question 3: What does thread.join() do?
   D) Locks a thread
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! join() waits for thread completion\n")
         else:
@@ -108029,7 +108306,7 @@ Question 1: What keyword creates a coroutine?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! 'async def' creates coroutines\n")
         else:
@@ -108044,7 +108321,7 @@ Question 2: How do you run multiple coroutines concurrently?
   D) Use time.sleep()
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! asyncio.gather() runs coroutines concurrently\n")
         else:
@@ -108061,7 +108338,7 @@ Question 3: What's wrong with this code?
   D) Wrong syntax
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Must use 'await greet()' to execute coroutine\n")
         else:
@@ -108849,7 +109126,7 @@ Question 1: How do you prevent SQL injection?
   D) Escape characters
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! Use parameterized queries (?) to prevent SQL injection\n")
         else:
@@ -108864,7 +109141,7 @@ Question 2: What must you do to save changes to database?
   D) Nothing, automatic
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("✓ Correct! Must call commit() to save changes\n")
         else:
@@ -108879,7 +109156,7 @@ Question 3: Which SQL command retrieves data?
   D) DELETE
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('C')
         if q3 == 'C':
             print("✓ Correct! SELECT retrieves data from tables\n")
         else:
@@ -108966,8 +109243,8 @@ class APIRequestsLesson(Lesson):
 The tower opens to reveal infinite portals - each connecting to distant
 servers across the world wide web.
 
-"Young Grixle, you stand at the threshold of MASTERY! You've learned
-threading, asyncio, and databases. Now, the final lesson:
+"Young Grixle, your professional toolkit grows mighty! You've learned
+threading, asyncio, and databases. Now, a new frontier:
 
 How do you connect your game to the WORLD? How do you submit high scores to
 global leaderboards? How do you check for updates? How do you build
@@ -109589,7 +109866,7 @@ the world to touch every server, every player, every cloud.
 methods, the requests library, JSON APIs, authentication, error handling,
 and building complete leaderboard and achievement systems!
 
-This is TRUE MASTERY! You began knowing nothing, and now you command:
+Look how far you've come! You began knowing nothing, and now you command:
 - Variables, data types, operators
 - Control flow, loops, functions
 - Lists, dictionaries, sets, tuples
@@ -109600,18 +109877,19 @@ This is TRUE MASTERY! You began knowing nothing, and now you command:
 - Databases and persistence
 - Web APIs and network communication
 
-You have EVERYTHING you need to build REAL games! RPGs with save systems,
-multiplayer shooters with leaderboards, puzzle games with cloud sync,
-adventure games with achievement systems!
+You're close to having EVERYTHING you need to build REAL games! RPGs
+with save systems, multiplayer shooters with leaderboards, puzzle games
+with cloud sync, adventure games with achievement systems!
 
 The requests library connects you to the WORLD. GET data, POST updates,
 authenticate with APIs, handle errors gracefully. Your games can now live
 BEYOND the player's machine!
 
-You stand at the summit, young Grixle. You have completed The Master's
-Summit. You are no longer a student - you are a PYTHON MASTER!"
+But the Professional's Forge still burns, young Grixle. Next you'll pull
+data straight out of web pages, build web apps of your own, and shape your
+projects like a professional. Only then will Act VIII be complete!"
 
-XP Gained: +10 | Reputation: +5 | ACHIEVEMENT UNLOCKED: Master of Python!
+XP Gained: +10 | Reputation: +5 | Skill Unlocked: Web Connector
         """)
 
     def challenge(self) -> bool:
@@ -109620,7 +109898,7 @@ XP Gained: +10 | Reputation: +5 | ACHIEVEMENT UNLOCKED: Master of Python!
                    CHALLENGE: API MASTERY TRIAL
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte conjures three final trials, each testing your mastery
+Elder Willowbyte conjures three trials, each testing your mastery
 of web APIs.
 
 "Show me you can connect to the world!"
@@ -109633,7 +109911,7 @@ Question 1: Which HTTP method retrieves data?
   D) DELETE
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('C')
         if q1 == 'C':
             print("✓ Correct! GET retrieves data from servers\n")
         else:
@@ -109648,7 +109926,7 @@ Question 2: What indicates a successful HTTP response?
   D) Status code 401
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! 200 OK indicates success\n")
         else:
@@ -109663,7 +109941,7 @@ Question 3: How should you store API keys?
   D) Print to console
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Use environment variables for security\n")
         else:
@@ -109678,13 +109956,10 @@ The portals unite into a single gateway - you now command the entire web!
 to leaderboards, authenticate users, sync achievements, and communicate
 with servers worldwide!
 
-Young Grixle, you have completed Act VIII: The Master's Summit!
-
-You have achieved TRUE PYTHON MASTERY! Go forth and build AMAZING games!"
+Your games can now reach far beyond the player's machine. A few more
+lessons, young Grixle, and the Professional's Forge will be complete!"
 
 [LESSON COMPLETE +10 XP]
-[ACT VIII COMPLETE +50 XP]
-[TITLE EARNED: Python Master]
         """)
 
         _correct = sum([q1 == 'C', q2 == 'C', q3 == 'B'])
@@ -110369,7 +110644,7 @@ Question 1: Which library parses HTML in Python?
 
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! BeautifulSoup parses HTML/XML\n")
         else:
@@ -110384,7 +110659,7 @@ Question 2: What should you check before scraping a website?
   D) JavaScript files
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('A')
         if q2 == 'A':
             print("✓ Correct! Always check robots.txt for scraping rules\n")
         else:
@@ -110399,7 +110674,7 @@ Question 3: Why add delays between scraping requests?
   D) To avoid bugs
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Delays prevent overwhelming servers\n")
         else:
@@ -111082,7 +111357,7 @@ Question 1: What decorator creates a Flask route?
   D) @url()
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! @app.route() maps URLs to functions\n")
         else:
@@ -111097,7 +111372,7 @@ Question 2: What template engine does Flask use?
   D) Handlebars
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! Flask uses Jinja2 templating\n")
         else:
@@ -111112,7 +111387,7 @@ Question 3: What should you NEVER do in production?
   D) Handle errors
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! Never run debug mode in production\n")
         else:
@@ -111794,7 +112069,7 @@ Question 1: Where should source code go in professional projects?
   D) code/ directory
         """)
 
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("✓ Correct! src/ is the standard source directory\n")
         else:
@@ -111809,7 +112084,7 @@ Question 2: What file lists Python dependencies?
   D) imports.txt
         """)
 
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('C')
         if q2 == 'C':
             print("✓ Correct! requirements.txt lists dependencies\n")
         else:
@@ -111824,7 +112099,7 @@ Question 3: What makes a directory a Python package?
   D) README.md
         """)
 
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("✓ Correct! __init__.py makes a directory a package\n")
         else:
@@ -112720,7 +112995,7 @@ Question 1: What should NEVER be committed to version control?
   C) The README
   D) Tests
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Never commit secrets; use .gitignore.")
         else:
@@ -112733,7 +113008,7 @@ Question 2: What is the purpose of automated tests?
   C) To format code
   D) To design logos
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Tests verify behavior and catch regressions.")
         else:
@@ -112746,7 +113021,7 @@ Question 3: What does CI/CD primarily automate?
   C) Deleting branches
   D) Drawing art
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! CI/CD automates build, test, and deploy.")
         else:
@@ -113284,7 +113559,7 @@ Question 1: What is the default metaclass in Python?
   C) class
   D) meta
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! type is the default metaclass.")
         else:
@@ -113297,7 +113572,7 @@ Question 2: A metaclass controls the creation of what?
   C) Modules
   D) Variables
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! Metaclasses control class creation.")
         else:
@@ -113310,7 +113585,7 @@ Question 3: How do you set a custom metaclass?
   C) meta C:
   D) C.meta = Meta
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('A')
         if q3 == 'A':
             print("Correct! Use class C(metaclass=Meta):.")
         else:
@@ -113801,7 +114076,7 @@ Question 1: Which methods define the descriptor protocol?
   C) __enter__ and __exit__
   D) __add__ and __sub__
 """)
-        q1 = input("Your answer (A/B/C/D): ").strip().upper()
+        q1 = self.ask_answer('B')
         if q1 == 'B':
             print("Correct! Descriptors define __get__/__set__/__delete__.")
         else:
@@ -113814,7 +114089,7 @@ Question 2: Which built-in is implemented as a descriptor?
   C) len
   D) range
 """)
-        q2 = input("Your answer (A/B/C/D): ").strip().upper()
+        q2 = self.ask_answer('B')
         if q2 == 'B':
             print("Correct! property is a descriptor.")
         else:
@@ -113827,7 +114102,7 @@ Question 3: A descriptor defines behavior when accessed as a what?
   C) List item
   D) String
 """)
-        q3 = input("Your answer (A/B/C/D): ").strip().upper()
+        q3 = self.ask_answer('B')
         if q3 == 'B':
             print("Correct! Descriptors act when used as class attributes.")
         else:
@@ -113986,6 +114261,8 @@ Write a NodeVisitor that counts:
 - Number of if statements
 - Number of for loops
 
+Store each count as an attribute of your visitor (e.g. self.functions).
+
 Test code:
 code = (triple quotes)
 def cast_spell(power):
@@ -114000,10 +114277,20 @@ def defend():
 (triple quotes)
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code)
+            namespace = player_globals(ast=ast)
+            exec(user_code, namespace)
+
+            visitors = [obj for obj in namespace.values()
+                        if isinstance(obj, type) and issubclass(obj, ast.NodeVisitor)
+                        and obj not in (ast.NodeVisitor, ast.NodeTransformer)]
+            if not visitors:
+                print("\n[CHALLENGE FAILED] No ast.NodeVisitor subclass found")
+                return False
 
             # Test the analyzer
             test_code = '''
@@ -114019,6 +114306,19 @@ def defend():
 '''
 
             tree = ast.parse(test_code)
+            analyzer = visitors[-1]()
+            analyzer.visit(tree)
+
+            # The test code has 2 functions, 2 if statements and 1 for loop
+            counts = []
+            for value in vars(analyzer).values():
+                values = value.values() if isinstance(value, dict) else [value]
+                counts.extend(v for v in values
+                              if isinstance(v, int) and not isinstance(v, bool))
+            if counts.count(2) < 2 or counts.count(1) < 1:
+                print("\n[CHALLENGE FAILED] Expected 2 functions, 2 if statements")
+                print(f"and 1 for loop. Your visitor recorded: {vars(analyzer)}")
+                return False
 
             print("\n[CHALLENGE COMPLETE +15 XP]")
             print("You've mastered code analysis! The Wyrm's spells are exposed!")
@@ -114220,10 +114520,31 @@ Requirements:
 Test: Write a cast_any_spell(spell: Spell) function
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code)
+            namespace = player_globals()
+            exec(user_code, namespace)
+
+            needed = ('Spell', 'FireSpell', 'IceSpell', 'cast_any_spell')
+            missing = [name for name in needed if name not in namespace]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Missing: {', '.join(missing)}")
+                return False
+
+            for name in ('FireSpell', 'IceSpell'):
+                spell_class = namespace[name]
+                if namespace['Spell'] in getattr(spell_class, '__mro__', ()):
+                    print(f"\n[CHALLENGE FAILED] {name} inherits from Spell -")
+                    print("a Protocol is satisfied by shape, not inheritance!")
+                    return False
+                if not isinstance(spell_class().cast(), str):
+                    print(f"\n[CHALLENGE FAILED] {name}().cast() must return a str")
+                    return False
+                namespace['cast_any_spell'](spell_class())
+
             print("\n[CHALLENGE COMPLETE +15 XP]")
             print("Protocol mastery achieved! The Wyrm's spell types are categorized!")
             return True
@@ -114503,16 +114824,25 @@ Write:
 
 3. Call asyncio.run(defend_all())
 
-HINT: Remember to use 'await' with asyncio.sleep() and asyncio.gather()!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            import time
+            namespace = player_globals(asyncio=asyncio, time=time)
             start = time.time()
-            exec(user_code, {'asyncio': asyncio, 'time': time})
+            exec(user_code, namespace)
             elapsed = time.time() - start
+
+            for name in ('cast_defense', 'defend_all'):
+                if not inspect.iscoroutinefunction(namespace.get(name)):
+                    print(f"\n[CHALLENGE FAILED] Write {name} as an 'async def' function")
+                    return False
+            if 'gather' not in user_code:
+                print("\n[CHALLENGE FAILED] Use asyncio.gather() to run the spells together")
+                return False
 
             # Should complete in ~0.5s if concurrent, ~2.5s if sequential
             if elapsed < 1.0:
@@ -114521,7 +114851,7 @@ HINT: Remember to use 'await' with asyncio.sleep() and asyncio.gather()!
                 print("You've mastered concurrent defense!")
                 return True
             else:
-                print(f"\n[PARTIAL SUCCESS +5 XP]")
+                print("\n[NOT QUITE - CHALLENGE NOT PASSED]")
                 print(f"Took {elapsed:.2f}s - spells may be running sequentially?")
                 print("Try using asyncio.gather() for true concurrency!")
                 return False
@@ -114894,10 +115224,21 @@ Requirements:
 The output should show concurrent production and consumption!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            exec(user_code, {'asyncio': asyncio})
+            namespace = player_globals(asyncio=asyncio)
+            exec(user_code, namespace)
+
+            needed = {'Queue': 'an asyncio.Queue', 'task_done': 'queue.task_done()',
+                      '.join(': 'await queue.join()', 'cancel(': 'task.cancel()'}
+            missing = [what for key, what in needed.items() if key not in user_code]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Your code needs: {', '.join(missing)}")
+                return False
+
             print("\n[CHALLENGE COMPLETE +20 XP]")
             print("All Wyrm heads defeated! Advanced async mastery achieved!")
             return True
@@ -115230,11 +115571,13 @@ After 40: 13
 ...
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
             # Setup test environment
-            test_globals = {'range': range, 'print': print}
+            test_globals = player_globals(range=range)
             exec(user_code, test_globals)
 
             if 'amplifier' in test_globals:
@@ -115597,10 +115940,12 @@ Fighting Iron Wyrm!
 Exiting battle arena...
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'BattleArena' in test_globals:
@@ -116155,25 +116500,26 @@ Requirements:
 
 4. Print the spell's details
 
-HINT: Each builder method should return 'self' for chaining!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'SpellBuilder' in test_globals and 'Spell' in test_globals:
-                print("\\n[CHALLENGE COMPLETE +20 XP]")
+                print("\n[CHALLENGE COMPLETE +20 XP]")
                 print("Builder pattern mastered! Custom spells forged!")
                 return True
             else:
-                print("\\n[CHALLENGE FAILED] Missing Spell or SpellBuilder class")
+                print("\n[CHALLENGE FAILED] Missing Spell or SpellBuilder class")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Remember to return 'self' from each builder method!")
             return False
 
@@ -116671,13 +117017,14 @@ Requirements:
    print(spell.get_description())  # Basic Spell with Fire with Ice
    print(spell.get_damage())  # 45
 
-HINT: Each decorator should call the wrapped spell's methods!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'BasicSpell' in test_globals and 'FireEnhancement' in test_globals:
@@ -117333,13 +117680,14 @@ Requirements:
 
 Both observers should react!
 
-HINT: Store observers in a list and loop through them in notify()
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'EventSystem' in test_globals:
@@ -117876,13 +118224,14 @@ Requirements:
    )
    print(result)  # Should print 0
 
-HINT: map() should return Maybe.nothing() if self.is_nothing() is True!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'Maybe' in test_globals:
@@ -118398,20 +118747,22 @@ Requirements:
 
 Generator should be MUCH smaller!
 
-HINT: Use 'yield' for generator, return [...] for list!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'sys': sys}
+            test_globals = player_globals(sys=sys)
             exec(user_code, test_globals)
 
             if 'process_efficiently' in test_globals:
                 gen = test_globals['process_efficiently'](1000)
                 gen_size = sys.getsizeof(gen)
 
-                if gen_size < 200:  # Generators are tiny
+                # A real generator, not a list (sizes vary by Python version)
+                if inspect.isgenerator(gen):
                     print(f"\n[CHALLENGE COMPLETE +20 XP]")
                     print(f"Memory-efficient processing mastered! Generator: {gen_size} bytes")
                     return True
@@ -118956,13 +119307,14 @@ Requirements:
 
 Fast version should be 100-1000x faster!
 
-HINT: Set lookup is O(1), list lookup is O(n)!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'time': time}
+            test_globals = player_globals(time=time)
             exec(user_code, test_globals)
 
             if 'check_spells_fast' in test_globals:
@@ -119609,13 +119961,14 @@ Requirements:
    validate_password("NoDigits!") # False
    validate_password("no upper1!") # False
 
-HINT: Use string methods like .isupper(), .isdigit() or regex!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if 'validate_password' in test_globals:
@@ -120227,13 +120580,14 @@ controller.display_spells()
 
 Should print both spells!
 
-HINT: Model stores data, View displays it, Controller coordinates!
         """)
 
-        user_code = input("\nYour code:\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
             if all(cls in test_globals for cls in ['SpellModel', 'SpellView', 'SpellController']):
@@ -120815,31 +121169,41 @@ Requirements:
 4. Measure and print total time (should be ~2 seconds with 5 workers,
    not 10 seconds sequential!)
 
-HINT: Use executor.map() or executor.submit() with as_completed()!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            import time
-            test_globals = {'print': print, 'time': time, 'ThreadPoolExecutor': ThreadPoolExecutor}
+            test_globals = player_globals(time=time, ThreadPoolExecutor=ThreadPoolExecutor)
 
             start = time.time()
             exec(user_code, test_globals)
             elapsed = time.time() - start
 
+            if not callable(test_globals.get('cast_spell')):
+                print("\n[CHALLENGE FAILED] No cast_spell(minion_id) function found")
+                return False
+            if 'ThreadPoolExecutor' not in user_code:
+                print("\n[CHALLENGE FAILED] Cast the spells with a ThreadPoolExecutor")
+                return False
+            if test_globals['cast_spell'](7) != "Minion 7 defeated!":
+                print("\n[CHALLENGE FAILED] cast_spell(7) should return 'Minion 7 defeated!'")
+                return False
+
             if elapsed < 5:  # Should be much faster than sequential (10s)
-                print(f"\\n[CHALLENGE COMPLETE +25 XP]")
+                print(f"\n[CHALLENGE COMPLETE +25 XP]")
                 print(f"Parallel spell casting mastered! Time: {elapsed:.2f}s")
                 print("All minions defeated in record time!")
                 return True
             else:
-                print(f"\\n[CHALLENGE FAILED] Too slow: {elapsed:.2f}s")
+                print(f"\n[CHALLENGE FAILED] Too slow: {elapsed:.2f}s")
                 print("Did you use parallel execution?")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use ThreadPoolExecutor with max_workers=5!")
             return False
 
@@ -121449,21 +121813,37 @@ Requirements:
 
 All tasks should be processed!
 
-HINT: Use queue.Queue() for thread safety or a simple list with locks!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'threading': threading, 'time': time, 'queue': queue}
+            test_globals = player_globals(threading=threading, time=time, queue=queue)
             exec(user_code, test_globals)
 
-            print("\\n[CHALLENGE COMPLETE +25 XP]")
+            if 'TaskQueue' not in test_globals:
+                print("\n[CHALLENGE FAILED] No TaskQueue class found")
+                return False
+            if 'Thread' not in user_code:
+                print("\n[CHALLENGE FAILED] Run your workers with threading.Thread")
+                return False
+            task_queue = test_globals['TaskQueue']()
+            for task in ('scout', 'guard', 'heal'):
+                task_queue.add_task(task)
+            processed = {task_queue.process_task() for _ in range(3)}
+            if processed != {'scout', 'guard', 'heal'}:
+                print("\n[CHALLENGE FAILED] process_task() should return each added task")
+                print(f"Added scout, guard, heal - got back {processed}")
+                return False
+
+            print("\n[CHALLENGE COMPLETE +25 XP]")
             print("Task queue mastered! Distributed work processing achieved!")
             return True
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use queue.Queue() for thread-safe task queue!")
             return False
 
@@ -121899,10 +122279,12 @@ Test: Create 20 enemies, defeat them using ThreadPoolExecutor with
 This tests: OOP, threading, locks, and proper design!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print, 'threading': threading, 'ThreadPoolExecutor': ThreadPoolExecutor}
+            test_globals = player_globals(threading=threading, ThreadPoolExecutor=ThreadPoolExecutor)
             exec(user_code, test_globals)
 
             # Test it
@@ -121921,23 +122303,23 @@ This tests: OOP, threading, locks, and proper design!
                 stats = system.get_stats()
 
                 if stats['defeated'] == 20 and stats['active'] == 0:
-                    print("\\n" + "="*75)
+                    print("\n" + "="*75)
                     print("    🏆 THE WYRM STAGGERS! PART I COMPLETE! 🏆")
                     print("="*75)
-                    print("\\n[CHALLENGE COMPLETE +50 XP]")
-                    print("\\nYou've wounded the Iron Wyrm with clean, concurrent code!")
+                    print("\n[CHALLENGE COMPLETE +50 XP]")
+                    print("\nYou've wounded the Iron Wyrm with clean, concurrent code!")
                     print("All 20 minions defeated with thread-safe operations!")
-                    print("\\nPrepare for Part II: The World's Salvation!")
+                    print("\nPrepare for Part II: The World's Salvation!")
                     return True
                 else:
-                    print(f"\\n[CHALLENGE FAILED] Stats incorrect: {stats}")
+                    print(f"\n[CHALLENGE FAILED] Stats incorrect: {stats}")
                     return False
             else:
-                print("\\n[CHALLENGE FAILED] No BattleSystem class found")
+                print("\n[CHALLENGE FAILED] No BattleSystem class found")
                 return False
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
             print("HINT: Use locks around shared data access!")
             return False
 
@@ -122352,12 +122734,12 @@ But your adventure... has just begun.
                     🎊 CONGRATULATIONS! 🎊
 
             You have completed THE VERDANT CODE!
-                 All 9 Acts, 185 Lessons!
+                 All 10 Acts, 181 Lessons!
 
         From beginner to master, you persevered!
            The realm is saved by your code!
 
-                Total XP: 10,000+
+             Total XP: up to 4,267
               Reputation: LEGENDARY
               Rank: PYTHON MASTER
 
@@ -122399,34 +122781,63 @@ Requirements:
 This is your final proof of PYTHON MASTERY!
         """)
 
-        user_code = input("\\nYour code:\\n> ")
+        user_code = self.read_code()
+        if user_code is None:
+            return False
 
         try:
-            test_globals = {'print': print}
+            test_globals = player_globals()
             exec(user_code, test_globals)
 
-            print("\\n" + "="*75)
+            caster_class = test_globals.get('SpellCaster')
+            if not isinstance(caster_class, type):
+                print("\n[CHALLENGE FAILED] No SpellCaster class found")
+                return False
+            if not isinstance(getattr(caster_class, 'mana_percentage', None), property):
+                print("\n[CHALLENGE FAILED] mana_percentage must be a @property")
+                return False
+            caster = caster_class("Tester", 1, 100)
+            mana_before = caster.mana
+            caster.cast_spell("Fireball")
+            if not caster.mana < mana_before:
+                print("\n[CHALLENGE FAILED] cast_spell() should decrease mana")
+                return False
+
+            tree = ast.parse(user_code)
+            used = {type(node) for node in ast.walk(tree)}
+            calls = {node.func.id for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+            needed = {'a list comprehension': ast.ListComp in used,
+                      'map()': 'map' in calls,
+                      'try/except': ast.Try in used,
+                      'a with statement': ast.With in used}
+            missing = [what for what, ok in needed.items() if not ok]
+            if missing:
+                print(f"\n[CHALLENGE FAILED] Still missing: {', '.join(missing)}")
+                return False
+
+            print("\n" + "="*75)
             print("    🌟 THE IRON WYRM IS BANISHED FOREVER! 🌟")
             print("="*75)
-            print("\\n🏆 [CHALLENGE COMPLETE +100 XP] 🏆")
-            print("\\n" + "="*75)
+            print("\n🏆 [CHALLENGE COMPLETE +100 XP] 🏆")
+            print("\n" + "="*75)
             print("         🎓 YOU ARE A CERTIFIED PYTHON MASTER! 🎓")
             print("="*75)
-            print("\\nYou have:")
-            print("  ✓ Completed all 185 lessons across 9 Acts")
+            print("\nYou have:")
+            print("  ✓ Journeyed through all 10 Acts of the Verdant Code")
             print("  ✓ Mastered Python from basics to advanced")
             print("  ✓ Defeated the Iron Wyrm of complexity")
             print("  ✓ Saved the realm with clean code")
-            print("\\nYour journey from 'Hello World' to distributed systems")
+            print("\nYour journey from 'Hello World' to distributed systems")
             print("is complete. You are ready to build ANYTHING!")
-            print("\\nGo forth and code, MASTER GRIXLE!")
-            print("\\nThe realm thanks you. 🙏")
+            print("\nGo forth and code, MASTER GRIXLE!")
+            print("\nThe realm thanks you. 🙏")
             print("="*75)
             return True
 
         except Exception as e:
-            print(f"\\n[CHALLENGE FAILED] Error: {e}")
-            print("\\nThe Wyrm's essence lingers... Try again!")
+            print(f"\n[CHALLENGE FAILED] Error: {e}")
+            print("\nThe Wyrm's essence lingers... Try again!")
             print("HINT: Review all the concepts - OOP, properties, comprehensions, error handling!")
             return False
 
@@ -122435,7 +122846,131 @@ This is your final proof of PYTHON MASTERY!
 # LESSON REGISTRY - Maps Acts to Lessons
 # ============================================================================
 
+# ============================================================================
+# REWARDS - what each lesson pays, matching what its story text promises
+# ============================================================================
+
+# lesson_id: (XP, Reputation). Every other lesson pays 10 XP and 5 Rep.
+# XP is scaled by hints and retries (reward_multiplier); Rep is not.
+LESSON_REWARDS = {
+    # Act II
+    'dict_comprehension': (10, 10),
+    'nested_structures': (8, 5),
+    'string_advanced': (8, 5),
+    'string_formatting': (8, 5),
+    # Act IV-VIII finales
+    'type_hints': (200, 50),
+    'persistence_finale': (200, 50),
+    'oop_finale': (200, 100),
+    'big_o_notation': (15, 10),
+    'algorithm_finale': (200, 100),
+    'professional_finale': (200, 100),
+    # Act IX - The Master's Path
+    'metaclasses': (15, 8),
+    'descriptors': (15, 8),
+    'ast_manipulation': (15, 8),
+    'protocols': (15, 8),
+    'async_foundations': (15, 8),
+    'async_advanced': (20, 10),
+    'generators_advanced': (18, 9),
+    'context_managers_advanced': (18, 9),
+    'design_patterns_creational': (20, 12),
+    'design_patterns_structural': (20, 12),
+    'design_patterns_behavioral': (22, 14),
+    'design_patterns_functional': (25, 15),
+    'memory_management': (20, 12),
+    'performance_optimization': (20, 12),
+    'security_best_practices': (25, 15),
+    'architecture_patterns': (25, 15),
+    'concurrency_patterns': (25, 15),
+    'distributed_systems': (25, 15),
+    'final_battle_part_one': (50, 25),
+    'final_battle_part_two': (100, 50),
+}
+
+# Act: (bonus XP, bonus Rep), paid once when every lesson in the Act is
+# passed (skipped lessons don't count). Never reduced by hints.
+ACT_BONUSES = {
+    1: (50, 0),
+    2: (50, 0),
+    3: (100, 50),
+    6: (1000, 0),
+}
+
+# Hints for the Act IX code challenges (type HINT while writing code)
+CODE_HINTS = {
+    'ast_manipulation': "Subclass ast.NodeVisitor and add visit_FunctionDef, visit_If "
+                        "and visit_For methods. In each, add 1 to a counter such as "
+                        "self.functions, then call self.generic_visit(node) so nested "
+                        "code is visited too.",
+    'protocols': "from typing import Protocol, then class Spell(Protocol): with "
+                 "def cast(self) -> str: ... - give FireSpell and IceSpell their own "
+                 "cast() methods WITHOUT writing (Spell) after their names.",
+    'async_foundations': "Use 'await' with asyncio.sleep() and asyncio.gather(), e.g. "
+                         "await asyncio.gather(*(cast_defense(i) for i in range(1, 6))).",
+    'async_advanced': "Producers: await queue.put(...). Consumers: loop on "
+                      "await queue.get(), then call queue.task_done(). After "
+                      "gathering the producers, await queue.join(), then .cancel() "
+                      "each consumer task.",
+    'generators_advanced': "Inside 'while True:', write 'feedback = yield power', then "
+                           "adjust power and keep it in range with max(5, min(50, power)).",
+    'context_managers_advanced': "__enter__ sets arena_active and returns self; "
+                                 "__exit__(self, exc_type, exc_value, traceback) "
+                                 "prints, resets the flag and returns False.",
+    'design_patterns_creational': "Each builder method should return 'self' for chaining!",
+    'design_patterns_structural': "Each decorator should call the wrapped spell's methods!",
+    'design_patterns_behavioral': "Store observers in a list and loop through them in notify().",
+    'design_patterns_functional': "map() should return Maybe.nothing() if self.is_nothing() is True!",
+    'memory_management': "Use 'yield' for the generator, and return [...] for the list!",
+    'performance_optimization': "Set lookup is O(1), list lookup is O(n)!",
+    'security_best_practices': "Use string methods like .isupper(), .isdigit() or regex!",
+    'architecture_patterns': "Model stores data, View displays it, Controller coordinates!",
+    'concurrency_patterns': "Use executor.map() or executor.submit() with as_completed()!",
+    'distributed_systems': "Use queue.Queue() for thread safety, or a simple list with locks!",
+    'final_battle_part_one': "Wrap the bodies of add_enemy, defeat_enemy and get_stats in "
+                             "'with self.lock:' so threads can't change the list at once.",
+    'final_battle_part_two': "Make mana_percentage a @property, subtract mana in "
+                             "cast_spell(), build names with [... for ...], call "
+                             "list(map(caster.cast_spell, names)) inside try/except, "
+                             "and use a with statement (e.g. open a file).",
+}
+
+
 def get_lesson_registry():
+    '''The lessons of every Act, with their rewards applied'''
+    registry = _build_lesson_registry()
+    for lessons in registry.values():
+        for lesson in lessons:
+            lesson.xp_reward, lesson.rep_reward = LESSON_REWARDS.get(
+                lesson.lesson_id, (10, 5))
+    return registry
+
+
+_MAX_TOTALS = {}
+
+
+def _max_totals() -> Tuple[int, int]:
+    '''(XP, Rep) for passing every lesson first try without hints'''
+    if not _MAX_TOTALS:
+        lessons = [l for ls in get_lesson_registry().values() for l in ls]
+        _MAX_TOTALS['xp'] = (sum(l.xp_reward for l in lessons)
+                             + sum(xp for xp, _ in ACT_BONUSES.values()))
+        _MAX_TOTALS['rep'] = (sum(l.rep_reward for l in lessons)
+                              + sum(r for _, r in ACT_BONUSES.values()))
+    return _MAX_TOTALS['xp'], _MAX_TOTALS['rep']
+
+
+def max_total_xp() -> int:
+    '''Most XP the game can award'''
+    return _max_totals()[0]
+
+
+def max_total_rep() -> int:
+    '''Most Reputation the game can award'''
+    return _max_totals()[1]
+
+
+def _build_lesson_registry():
     '''
     Returns a dictionary mapping Act numbers to lists of lesson instances.
     This is the central registry that the game uses to determine which
@@ -122658,27 +123193,32 @@ def get_next_lesson(progress: GameProgress):
     Returns (lesson_instance, act_number, lesson_index) or (None, None, None) if complete.
     '''
     registry = get_lesson_registry()
+    acts = sorted(registry)
+    done = set(progress.completed_lessons)
 
     current_act = progress.current_act
+    if current_act not in registry:
+        current_act = acts[0]
 
-    # Check current act for incomplete lessons
-    if current_act in registry:
-        lessons = registry[current_act]
-        for i, lesson in enumerate(lessons):
-            if lesson.lesson_id not in progress.completed_lessons:
-                return (lesson, current_act, i)
+    # Search the current Act, then later Acts, then wrap around to any
+    # earlier Act the player jumped past - never re-serve a finished lesson
+    start = acts.index(current_act)
+    for act in acts[start:] + acts[:start]:
+        for i, lesson in enumerate(registry[act]):
+            if lesson.lesson_id not in done:
+                if act != progress.current_act:
+                    progress.current_act = act
+                    if act not in progress.unlocked_acts:
+                        progress.unlocked_acts.append(act)
+                    if progress.preferences.get('auto_save', True):
+                        progress.save_progress()
+                return (lesson, act, i)
 
-    # Current act complete, move to next act
-    next_act = current_act + 1
-    if next_act in registry and registry[next_act]:
-        progress.current_act = next_act
-        if next_act not in progress.unlocked_acts:
-            progress.unlocked_acts.append(next_act)
-        progress.save_progress()
-        return (registry[next_act][0], next_act, 0)
-
-    # All lessons complete!
+    # Every lesson in every Act is complete!
     return (None, None, None)
+
+
+TOTAL_XP_AVAILABLE = max_total_xp()
 
 
 # ============================================================================
@@ -122692,41 +123232,51 @@ class StoryMode:
         self.progress = progress
 
     def run(self):
-        '''Run story mode'''
-        print("\n" + "=" * 70)
-        print("  STORY MODE - The Quest to Save Fraylon")
-        print("=" * 70)
-        print(f"\nHero: {self.progress.player_name}")
-        print(f"Rank: {self.progress.hero_rank}")
-        print(f"Act {self.progress.current_act} | {self.progress.total_score} XP | {self.progress.reputation} Rep")
-        print(f"Lessons: {len(self.progress.completed_lessons)} completed")
-        print()
+        '''Run story mode until the player returns to the main menu'''
+        while True:
+            p = self.progress
+            print("\n" + "=" * 70)
+            print("  STORY MODE - The Quest to Save Fraylon")
+            print("=" * 70)
+            print(f"\nHero: {p.player_name}")
+            print(f"Rank: {p.hero_rank}")
+            print(f"Act {p.current_act} | {p.total_score} XP | {p.reputation} Rep")
+            print(f"Lessons: {p.lessons_passed()} completed"
+                  + (f", {len(p.skipped_lessons)} skipped" if p.skipped_lessons else ""))
+            print()
 
-        print("Options:")
-        print("  1. Continue your quest")
-        print("  2. Jump to specific Act")
-        print("  3. View progress and achievements")
-        print("  4. Save game manually")
-        print("  5. Return to main menu")
-        print("  6. Reset storyline (delete ALL progress)")
-        print()
+            print("Options:")
+            print("  1. Continue your quest")
+            print("  2. Jump to specific Act")
+            print("  3. View progress and achievements")
+            print("  4. Save game manually")
+            print("  5. Return to main menu")
+            print("  6. Reset storyline (delete ALL progress)")
+            print()
 
-        choice = input("Choice (1-6): ").strip()
+            choice = input("Choice (1-6): ").strip()
 
-        if choice == '1':
-            self.continue_quest()
-        elif choice == '2':
-            self.jump_to_act()
-        elif choice == '3':
-            self.view_progress()
-        elif choice == '4':
-            self.progress.manual_save()
-            input("\n[Press Enter...]")
-        elif choice == '6':
-            self.reset_storyline()
+            if choice == '1':
+                self.continue_quest()
+            elif choice == '2':
+                self.jump_to_act()
+            elif choice == '3':
+                self.view_progress()
+            elif choice == '4':
+                p.manual_save()
+                input("\n[Press Enter...]")
+            elif choice == '5':
+                return
+            elif choice == '6':
+                if self.reset_storyline():
+                    # Back to the main menu, which starts the new game
+                    return
+            else:
+                print("\n⚠ Invalid choice. Enter 1-6.")
 
-    def reset_storyline(self):
-        '''Wipe all progress, only after the player types RESET to confirm'''
+    def reset_storyline(self) -> bool:
+        '''Wipe all progress, only after the player types RESET to confirm.
+        Returns True if the progress was reset.'''
         p = self.progress
         print("\n" + "=" * 70)
         print("  ⚠ RESET STORYLINE")
@@ -122742,13 +123292,15 @@ class StoryMode:
         if confirm != "RESET":
             print("\n✓ Reset cancelled. Your progress is safe.")
             input("\n[Press Enter...]")
-            return
+            return False
 
-        if p.reset_all():
+        reset = p.reset_all()
+        if reset:
             print("\n✓ All progress deleted. A new legend awaits...")
         else:
             print("\n⚠ Could not delete the save file. Your progress was NOT reset.")
         input("\n[Press Enter...]")
+        return reset
 
     def continue_quest(self):
         '''Continue from current position - run next lesson'''
@@ -122761,8 +123313,13 @@ class StoryMode:
                 print("\n" + "=" * 70)
                 print("  🎉 CONGRATULATIONS! 🎉")
                 print("=" * 70)
-                print("\nYou have completed ALL available lessons!")
-                print("You are a true master of Python!")
+                skipped = len(self.progress.skipped_lessons)
+                print("\nYou have reached the end of every Act!")
+                if skipped:
+                    print(f"You skipped {skipped} lesson(s) along the way - replay them")
+                    print("from 'Jump to specific Act' to earn their XP and Rep.")
+                else:
+                    print("You are a true master of Python!")
                 print(f"\nFinal Status:")
                 print(f"  Total XP: {self.progress.total_score}")
                 print(f"  Reputation: {self.progress.reputation}")
@@ -122796,7 +123353,10 @@ class StoryMode:
                 print("\n" + "=" * 70)
                 cont = input("Continue to next lesson? (Y/n): ").strip().lower()
                 if cont not in ('', 'y', 'yes'):
-                    print("\nProgress saved! Come back anytime to continue your quest.")
+                    if self.progress.preferences.get('auto_save', True):
+                        print("\nProgress saved! Come back anytime to continue your quest.")
+                    else:
+                        print("\nAuto-save is off - choose 'Save game manually' to keep this progress.")
                     input("\n[Press Enter...]")
                     return
             else:
@@ -122916,7 +123476,7 @@ class StoryMode:
         print(f"  Reputation: {self.progress.reputation}")
         print(f"  Skill Level: {self.progress.skill_level.title()}")
         print(f"\nProgress:")
-        print(f"  Lessons Completed: {len(self.progress.completed_lessons)}")
+        print(f"  Lessons Completed: {self.progress.lessons_passed()}")
         print(f"  Lessons Skipped: {len(self.progress.skipped_lessons)}")
         print(f"  Time Played: {int(self.progress.time_played // 60)} minutes")
         print(f"\nAchievements: {len(self.progress.achievements)}")
@@ -122928,22 +123488,31 @@ class StoryMode:
 class ReferenceMode:
     '''Reference Mode - Browse without saves'''
 
+    def __init__(self, progress: Optional[GameProgress] = None):
+        # Only read for settings (e.g. paging); Reference Mode never saves
+        self.progress = progress
+
     def run(self):
-        '''Run reference mode'''
-        print("\n" + "=" * 70)
-        print("  REFERENCE MODE - Library of Knowledge")
-        print("=" * 70)
-        print("\nBrowse topics without affecting Story Mode")
-        print("\nSelect Act to browse:")
-        for i in range(10):
-            print(f"  {i}. Act {i}")
-        print("  b. Back")
-        print()
+        '''Run reference mode until the player goes back'''
+        while True:
+            print("\n" + "=" * 70)
+            print("  REFERENCE MODE - Library of Knowledge")
+            print("=" * 70)
+            print("\nBrowse topics without affecting Story Mode")
+            print("\nSelect Act to browse:")
+            for i in range(10):
+                print(f"  {i}. Act {i}")
+            print("  b. Back to main menu")
+            print()
 
-        choice = input("Choice: ").strip().lower()
+            choice = input("Choice: ").strip().lower()
 
-        if choice != 'b' and choice.isdigit() and 0 <= int(choice) <= 9:
-            self.browse_act(int(choice))
+            if choice == 'b':
+                return
+            if choice.isdigit() and 0 <= int(choice) <= 9:
+                self.browse_act(int(choice))
+            else:
+                print("\n⚠ Invalid choice. Enter 0-9 or b.")
 
     def browse_act(self, act: int):
         '''Browse Act topics - show lessons and allow selection'''
@@ -122991,8 +123560,10 @@ class ReferenceMode:
             print("=" * 70)
             print(f"\n{lesson.description}\n")
 
-            # Show the teaching content
-            lesson.teach_paged()
+            # Show the teaching content, honouring the paging setting
+            paged = (self.progress is None
+                     or self.progress.preferences.get('page_text', True))
+            lesson.teach_paged(paged)
             lesson.show_common_pitfalls()
             lesson.show_best_practices()
 
@@ -123003,8 +123574,11 @@ class ReferenceMode:
             practice = input("\nWould you like to try the practice challenge? (y/n): ").strip().lower()
 
             if practice == 'y':
-                lesson.challenge()
-                print("\n✓ Practice complete! (Progress not saved in Reference Mode)")
+                if lesson.challenge():
+                    print("\n✓ Practice passed! (Progress not saved in Reference Mode)")
+                else:
+                    print("\n✗ Not passed this time - review the lesson and try again.")
+                    print("  (Progress not saved in Reference Mode)")
                 input("\n[Press Enter to continue...]")
                 return
             else:
@@ -123055,8 +123629,8 @@ def first_run_setup(progress: GameProgress):
     print("  CHARACTER CREATION")
     print("=" * 70)
     print("\nDefault: Grixle Mossroot, Goblin Druid")
-    choice = input("Use default? (y/n): ").strip().lower()
-    if choice != 'y':
+    choice = input("Use default? (Y/n): ").strip().lower()
+    if choice not in ('', 'y', 'yes'):
         name = input("\nYour name: ").strip()
         if name:
             progress.player_name = name
@@ -123066,9 +123640,16 @@ def first_run_setup(progress: GameProgress):
     input("\n[Press Enter to begin...]")
 
 
-def main_menu():
+def main_menu(progress: Optional[GameProgress] = None):
     '''Main game menu'''
-    progress = GameProgress()
+    if progress is None:
+        progress = GameProgress()
+
+    if progress.migrated_from:
+        print(f"\n✓ Found your save in {progress.migrated_from}")
+        print(f"  It now lives in {progress.save_file}, so your progress is kept")
+        print("  wherever you start the game from.")
+        progress.migrated_from = None
 
     while True:
         # New game, or the storyline was just reset from Story Mode
@@ -123098,7 +123679,7 @@ def main_menu():
             story_mode = StoryMode(progress)
             story_mode.run()
         elif choice == '2':
-            reference_mode = ReferenceMode()
+            reference_mode = ReferenceMode(progress)
             reference_mode.run()
         elif choice == '3':
             assessment = SkillAssessment()
@@ -123121,13 +123702,15 @@ def main_menu():
                 print("\n" + "=" * 70)
                 print("  SETTINGS")
                 print("=" * 70)
-                print(f"  1. Show hints:     {'ON' if p.get('show_hints', True) else 'OFF'}")
+                print(f"  1. Offer hints (H): {'ON' if p.get('show_hints', True) else 'OFF'}")
                 print(f"  2. Auto-save:      {'ON' if p.get('auto_save', True) else 'OFF'}")
                 print(f"  3. Allow skipping: {'ON' if p.get('skip_enabled', True) else 'OFF'}")
                 print(f"  4. Page long story text: {'ON' if p.get('page_text', True) else 'OFF'}")
                 print("  5. Back")
+                print("  6. Reset ALL progress (start over from scratch)")
+                print(f"\n  Progress is saved to: {progress.save_file}")
                 print()
-                sett = input("Toggle (1-5): ").strip()
+                sett = input("Choose (1-6): ").strip()
                 if sett == '1':
                     p['show_hints'] = not p.get('show_hints', True)
                 elif sett == '2':
@@ -123139,6 +123722,10 @@ def main_menu():
                 elif sett == '5':
                     progress.save_progress()
                     break
+                elif sett == '6':
+                    if StoryMode(progress).reset_storyline():
+                        # The main menu starts the new game
+                        break
                 else:
                     print("\n⚠ Invalid choice")
         elif choice == '6':
@@ -123152,11 +123739,15 @@ def main_menu():
             print("\nThank you for playing!")
             input("\n[Press Enter...]")
         elif choice == '7':
-            progress.save_progress()
+            saved = progress.save_progress()
             print("\n" + "=" * 70)
             print("  FAREWELL, HERO")
             print("=" * 70)
-            print(f"\n✓ {progress.player_name}, your progress is saved.")
+            if saved:
+                print(f"\n✓ {progress.player_name}, your progress is saved.")
+            else:
+                print(f"\n⚠ {progress.player_name}, your progress could NOT be saved to")
+                print(f"  {progress.save_file}")
             print(f"✓ Rank: {progress.hero_rank}")
             print(f"✓ {progress.total_score} XP earned")
             print("\nFraylon awaits your return...")
@@ -123169,15 +123760,22 @@ def main_menu():
 
 def main():
     '''Main entry point'''
+    progress = None
     try:
         checker = PreFlightCheck()
         if not checker.run_all_checks():
             return
 
-        main_menu()
+        progress = GameProgress()
+        main_menu(progress)
 
     except (KeyboardInterrupt, EOFError):
-        print("\n\n⚠ Quest interrupted. Progress saved.")
+        saved =(progress is not None and progress.first_run_complete
+                 and progress.save_progress())
+        if saved:
+            print("\n\n⚠ Quest interrupted. Progress saved.")
+        else:
+            print("\n\n⚠ Quest interrupted.")
         print("Return when ready, hero.")
     except Exception as e:
         print("\n\n💥 ERROR")
