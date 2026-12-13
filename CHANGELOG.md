@@ -22,8 +22,10 @@ game, plus documentation and repository housekeeping.
   lessons 15–100 XP, the Act IV–VIII finales 200, and Acts I, II, III and VI a
   completion bonus (+50, +50, +100/+50 Rep, +1,000) once every lesson in the Act
   is passed. 4,267 XP and 1,520 Rep in all (was a flat 10 XP / 5 Rep, 2,000 XP).
-  Three "Act complete" banners that appeared mid-Act were removed, and wrong
-  totals ("Total XP: 10,000+", the Act VII recap) corrected.
+  Three "Act complete" banners that appeared mid-Act were removed, and the
+  story text of those lessons (Dictionary Comprehensions, Quicksort, Web APIs)
+  now leads on to the rest of their Act instead of declaring it finished.
+  Wrong totals ("Total XP: 10,000+", the Act VII recap) corrected.
 - **Hints.** Type `H` at any quiz question to rule out half the wrong answers,
   or `HINT` in an Act IX code challenge (their printed hints moved behind it,
   and the seven without one got one). The Settings toggle now controls this.

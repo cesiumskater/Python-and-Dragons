@@ -15518,11 +15518,11 @@ BEST PRACTICES
 
 The intricate patterns condense into elegant, glowing comprehensions.
 
-Elder Willowbyte closes the ancient tome with satisfaction. "Perfect, Grixle!
-You've completed Act II - The Tome of Collections. You now command lists,
-tuples, sets, and dictionaries with full mastery.
+Elder Willowbyte marks the page and lets the tome fall open to its next
+chapter. "Perfect, Grixle! You can now build, transform, and filter whole
+dictionaries in a single expression.
 
-You've learned not just data structures, but the PHILOSOPHY of Python:
+You're learning not just data structures, but the PHILOSOPHY of Python:
 - Lists for order
 - Tuples for immutability
 - Sets for uniqueness
@@ -15531,9 +15531,11 @@ You've learned not just data structures, but the PHILOSOPHY of Python:
 With comprehensions, you write code that's both powerful and beautiful. This
 is the Python way - elegant, expressive, and effective!
 
-You are now ready for Act III: The Branching Paths - Control Flow!"
+But the Tome of Collections isn't finished with you yet. Real data rarely
+lives in one flat layer. Next, we descend into the Labyrinth of Data, where
+structures hide inside other structures!"
 
-XP Gained: +10 | Reputation: +10 | Achievement Unlocked: Data Structure Master
+XP Gained: +10 | Reputation: +10 | Skill Unlocked: Mapper's Shorthand
         """)
 
     def challenge(self) -> bool:
@@ -15542,9 +15544,9 @@ XP Gained: +10 | Reputation: +10 | Achievement Unlocked: Data Structure Master
                     CHALLENGE: THE COMPREHENSION GRANDMASTER
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte creates the final test - swirling dict comprehension patterns.
+Elder Willowbyte conjures swirling dict comprehension patterns in the air.
 
-"Complete Act II by proving your comprehension mastery!"
+"Prove the Mapper's Shorthand is truly yours!"
 
 Question 1: What does {x: x**2 for x in [1,2,3]} create?
   A) [1, 4, 9]
@@ -15590,24 +15592,21 @@ Question 3: When should you use a loop instead of dict comprehension?
         print("""
 ═══════════════════════════════════════════════════════════════════════════
 
-The tome bursts with brilliant light! All pages glow as one!
+The swirling patterns settle into the tome as a single glowing page!
 
-"MAGNIFICENT, GRIXLE! You have completed Act II: The Tome of Collections!
+"MAGNIFICENT, GRIXLE! The Mapper's Shorthand is yours!
 
-You now wield:
-  - Lists: Dynamic, ordered sequences
-  - Tuples: Immutable, safe data
-  - Sets: Unique, fast lookups
-  - Dictionaries: Powerful key-value mappings
-  - Comprehensions: Elegant data transformation
+You can now:
+  - Build a dictionary from any iterable in one line
+  - Transform keys and values as you go
+  - Filter entries with a condition
+  - Invert a mapping by swapping keys and values
+  - Choose a plain loop when it reads better
 
-You are no longer a novice. You are a MASTER OF DATA STRUCTURES!
+Half of the Tome of Collections lies behind you. Nested structures,
+copying, sorting and more still wait in its pages before Act II is done!"
 
-The path forward awaits. Act III: The Branching Paths will teach you to
-make decisions, control flow, and bring your programs to life!"
-
-[ACHIEVEMENT UNLOCKED: Data Structure Grandmaster]
-[NEW TITLE: Keeper of the Tome]
+[ACHIEVEMENT: Mapper's Shorthand]
         """)
 
         _correct = sum([q1 == 'B', q2 == 'B', q3 == 'B'])
@@ -85403,20 +85402,17 @@ Quicksort is SUPREME because:
   - In-place variants require only O(log n) extra space
   - Universally used: Most production sorts use quicksort variants
 
-You now understand the COMPLETE SORTING ARSENAL:
+Your SORTING ARSENAL grows:
   - Linear/Binary Search for finding elements
   - Bubble Sort for learning (simplicity > speed)
   - Selection Sort for guarantees (always O(n^2))
   - Insertion Sort for nearly-sorted data
   - Quicksort for general-purpose speed
 
-Act VII is complete! You've mastered algorithms - the power to solve
-problems efficiently and elegantly! The Algorithmic Arena has transformed
-you from novice to master!
-
-But your journey continues, young one. There are graph algorithms, dynamic
-programming, and advanced techniques awaiting. For now, bask in the glory
-of understanding the algorithms that power the digital world!"
+But the Algorithmic Arena has more to teach! Quicksort is swift on average,
+yet its worst case still lurks. Next you'll meet MERGE SORT, another
+divide-and-conquer sort that stays O(n log n) whatever the input. Beyond it
+wait Big O, recursion patterns, dynamic programming, and greedy algorithms!"
 
 XP Gained: +10 | Reputation: +5
         """)
@@ -85427,7 +85423,7 @@ XP Gained: +10 | Reputation: +5
                   CHALLENGE: SWIFT PARTITION TRIAL
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte manifests a final challenge of three crystalline trials.
+Elder Willowbyte manifests three crystalline trials.
 
 "Show me you can partition swiftly and sort with power!"
 
@@ -85481,27 +85477,21 @@ Question 3: Which pivot strategy best avoids worst-case complexity?
 The crystalline trials shatter perfectly, their fragments partitioning and
 reorganizing into a glowing mandala of perfect order!
 
-"MAGNIFICENT! You've MASTERED QUICKSORT and all of Act VII! You wield the
-power of divide-and-conquer sorting! You understand partitioning, pivot
-selection, recursion, and why O(n log n) dominates for real-world problems!
+"MAGNIFICENT! You've MASTERED QUICKSORT! You wield the power of
+divide-and-conquer sorting! You understand partitioning, pivot selection,
+recursion, and why O(n log n) dominates for real-world problems!
 
-You've conquered:
+You've conquered so far:
   - Linear Search: The foundation
   - Binary Search: Divide and conquer for searching
   - Bubble Sort: Simple but slow
   - Selection Sort: Guaranteed consistent
   - Insertion Sort: Adaptive and elegant
-  - Quicksort: The ultimate general-purpose sort
+  - Quicksort: Swift general-purpose sorting
 
-You now understand ALGORITHMS - the heart of computer science! From the
-ancient linear search to the modern quicksort, you've mastered the
-techniques that power civilization's digital infrastructure!
-
-The Algorithmic Arena stands as a monument to your achievements. Go forth,
-young Grixle, and apply these algorithms to create games, systems, and
-software that amazes all who encounter it!
-
-The power of algorithms is yours to command!"
+Catch your breath, young Grixle, but don't leave the arena yet. Merge sort
+waits in the next hall, and the Algorithmic Arena holds many more trials
+before Act VII is complete!"
 
 [LESSON COMPLETE +10 XP]
         """)
@@ -109253,8 +109243,8 @@ class APIRequestsLesson(Lesson):
 The tower opens to reveal infinite portals - each connecting to distant
 servers across the world wide web.
 
-"Young Grixle, you stand at the threshold of MASTERY! You've learned
-threading, asyncio, and databases. Now, the final lesson:
+"Young Grixle, your professional toolkit grows mighty! You've learned
+threading, asyncio, and databases. Now, a new frontier:
 
 How do you connect your game to the WORLD? How do you submit high scores to
 global leaderboards? How do you check for updates? How do you build
@@ -109876,7 +109866,7 @@ the world to touch every server, every player, every cloud.
 methods, the requests library, JSON APIs, authentication, error handling,
 and building complete leaderboard and achievement systems!
 
-This is TRUE MASTERY! You began knowing nothing, and now you command:
+Look how far you've come! You began knowing nothing, and now you command:
 - Variables, data types, operators
 - Control flow, loops, functions
 - Lists, dictionaries, sets, tuples
@@ -109887,18 +109877,19 @@ This is TRUE MASTERY! You began knowing nothing, and now you command:
 - Databases and persistence
 - Web APIs and network communication
 
-You have EVERYTHING you need to build REAL games! RPGs with save systems,
-multiplayer shooters with leaderboards, puzzle games with cloud sync,
-adventure games with achievement systems!
+You're close to having EVERYTHING you need to build REAL games! RPGs
+with save systems, multiplayer shooters with leaderboards, puzzle games
+with cloud sync, adventure games with achievement systems!
 
 The requests library connects you to the WORLD. GET data, POST updates,
 authenticate with APIs, handle errors gracefully. Your games can now live
 BEYOND the player's machine!
 
-You stand at the summit, young Grixle. You have completed The Master's
-Summit. You are no longer a student - you are a PYTHON MASTER!"
+But the Professional's Forge still burns, young Grixle. Next you'll pull
+data straight out of web pages, build web apps of your own, and shape your
+projects like a professional. Only then will Act VIII be complete!"
 
-XP Gained: +10 | Reputation: +5 | ACHIEVEMENT UNLOCKED: Master of Python!
+XP Gained: +10 | Reputation: +5 | Skill Unlocked: Web Connector
         """)
 
     def challenge(self) -> bool:
@@ -109907,7 +109898,7 @@ XP Gained: +10 | Reputation: +5 | ACHIEVEMENT UNLOCKED: Master of Python!
                    CHALLENGE: API MASTERY TRIAL
 ═══════════════════════════════════════════════════════════════════════════
 
-Elder Willowbyte conjures three final trials, each testing your mastery
+Elder Willowbyte conjures three trials, each testing your mastery
 of web APIs.
 
 "Show me you can connect to the world!"
@@ -109965,12 +109956,10 @@ The portals unite into a single gateway - you now command the entire web!
 to leaderboards, authenticate users, sync achievements, and communicate
 with servers worldwide!
 
-Young Grixle, you have completed Act VIII: The Master's Summit!
-
-You have achieved TRUE PYTHON MASTERY! Go forth and build AMAZING games!"
+Your games can now reach far beyond the player's machine. A few more
+lessons, young Grixle, and the Professional's Forge will be complete!"
 
 [LESSON COMPLETE +10 XP]
-[TITLE EARNED: Python Master]
         """)
 
         _correct = sum([q1 == 'C', q2 == 'C', q3 == 'B'])
