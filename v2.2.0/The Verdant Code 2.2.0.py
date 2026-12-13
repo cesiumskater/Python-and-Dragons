@@ -658,6 +658,14 @@ class GameProgress:
                                          if isinstance(x, str)]
                     self.unlocked_acts = [x for x in self.unlocked_acts
                                           if isinstance(x, int)]
+
+                    # Rank and level follow from XP and Rep; recompute them so
+                    # a save from an older version shows the right ones
+                    self._update_skill_level()
+                    self._update_hero_rank()
+                    badge = f'🎖️ Rank achieved: {self.hero_rank}'
+                    if self.reputation >= 25 and badge not in self.achievements:
+                        self.achievements.append(badge)
                     return True
             except (ValueError, KeyError, TypeError, OSError):
                 # ValueError covers bad JSON and bytes that aren't UTF-8
@@ -786,24 +794,25 @@ class GameProgress:
         else:
             self.skill_level = 'legendary'
 
+    # Reputation needed for each rank. Each passed lesson gives +5 Rep, so all
+    # 181 lessons give 905: Mythic Hero needs 180 of them.
+    HERO_RANKS = [
+        (900, '⭐ MYTHIC HERO OF FRAYLON ⭐'),
+        (600, 'The Syntax Sage'),
+        (400, 'Logic Master'),
+        (250, 'Syntax Mage'),
+        (150, 'Code Weaver'),
+        (75, 'Grove Guardian'),
+        (25, 'Novice Druid'),
+        (0, 'Unknown Wanderer'),
+    ]
+
     def _update_hero_rank(self):
-        '''Update hero rank'''
-        if self.reputation < 50:
-            self.hero_rank = 'Unknown Wanderer'
-        elif self.reputation < 150:
-            self.hero_rank = 'Novice Druid'
-        elif self.reputation < 300:
-            self.hero_rank = 'Grove Guardian'
-        elif self.reputation < 500:
-            self.hero_rank = 'Code Weaver'
-        elif self.reputation < 800:
-            self.hero_rank = 'Syntax Mage'
-        elif self.reputation < 1200:
-            self.hero_rank = 'Logic Master'
-        elif self.reputation < 1800:
-            self.hero_rank = 'The Syntax Sage'
-        else:
-            self.hero_rank = '⭐ MYTHIC HERO OF FRAYLON ⭐'
+        '''Update hero rank from reputation'''
+        for needed, rank in self.HERO_RANKS:
+            if self.reputation >= needed:
+                self.hero_rank = rank
+                return
 
     def reset_all(self) -> bool:
         '''Delete the save (and its backup) and start a brand-new game'''
@@ -17367,11 +17376,11 @@ Question 1: What does f"{3.14159:.2f}" produce?
             print("✗ Incorrect. :.2f formats float to 2 decimal places: 3.14. Answer is B\n")
 
         print("""
-Question 2: How to right-align "hello" in 10 characters using f-string?
-  A) f"{hello:>10}"
-  B) f"{hello:<10}"
-  C) f"{hello:10>}"
-  D) f"{hello:^10}"
+Question 2: Given word = "hello", how do you right-align it in 10 characters?
+  A) f"{word:>10}"
+  B) f"{word:<10}"
+  C) f"{word:10>}"
+  D) f"{word:^10}"
         """)
 
         q2 = input("Your answer (A/B/C/D): ").strip().upper()
@@ -21776,7 +21785,7 @@ Elder Willowbyte conjures three magical puzzles.
 
 "Prove your mastery of filtering, young druid!"
 
-Question 1: What does filter(None, [0, 1, '', 'a', False, True]) return?
+Question 1: What does list(filter(None, [0, 1, '', 'a', False, True])) return?
   A) [0, 1, '', 'a', False, True]
   B) [1, 'a', True]
   C) [0, '', False]
@@ -57097,7 +57106,7 @@ Elder Willowbyte presents three scroll writing scenarios.
 
 "Show me you can craft your own scrolls!"
 
-Question 1: What makes a directory a Python module?
+Question 1: What turns a directory of modules into a regular Python package?
 
   A) Adding __init__.py file
   B) Special folder icon
@@ -123081,8 +123090,13 @@ class StoryMode:
                 print("\n" + "=" * 70)
                 print("  🎉 CONGRATULATIONS! 🎉")
                 print("=" * 70)
-                print("\nYou have completed ALL available lessons!")
-                print("You are a true master of Python!")
+                skipped = len(self.progress.skipped_lessons)
+                print("\nYou have reached the end of every Act!")
+                if skipped:
+                    print(f"You skipped {skipped} lesson(s) along the way - replay them")
+                    print("from 'Jump to specific Act' to earn their XP and Rep.")
+                else:
+                    print("You are a true master of Python!")
                 print(f"\nFinal Status:")
                 print(f"  Total XP: {self.progress.total_score}")
                 print(f"  Reputation: {self.progress.reputation}")
@@ -123116,7 +123130,10 @@ class StoryMode:
                 print("\n" + "=" * 70)
                 cont = input("Continue to next lesson? (Y/n): ").strip().lower()
                 if cont not in ('', 'y', 'yes'):
-                    print("\nProgress saved! Come back anytime to continue your quest.")
+                    if self.progress.preferences.get('auto_save', True):
+                        print("\nProgress saved! Come back anytime to continue your quest.")
+                    else:
+                        print("\nAuto-save is off - choose 'Save game manually' to keep this progress.")
                     input("\n[Press Enter...]")
                     return
             else:
@@ -123248,6 +123265,10 @@ class StoryMode:
 class ReferenceMode:
     '''Reference Mode - Browse without saves'''
 
+    def __init__(self, progress: Optional[GameProgress] = None):
+        # Only read for settings (e.g. paging); Reference Mode never saves
+        self.progress = progress
+
     def run(self):
         '''Run reference mode until the player goes back'''
         while True:
@@ -123316,8 +123337,10 @@ class ReferenceMode:
             print("=" * 70)
             print(f"\n{lesson.description}\n")
 
-            # Show the teaching content
-            lesson.teach_paged()
+            # Show the teaching content, honouring the paging setting
+            paged = (self.progress is None
+                     or self.progress.preferences.get('page_text', True))
+            lesson.teach_paged(paged)
             lesson.show_common_pitfalls()
             lesson.show_best_practices()
 
@@ -123328,8 +123351,11 @@ class ReferenceMode:
             practice = input("\nWould you like to try the practice challenge? (y/n): ").strip().lower()
 
             if practice == 'y':
-                lesson.challenge()
-                print("\n✓ Practice complete! (Progress not saved in Reference Mode)")
+                if lesson.challenge():
+                    print("\n✓ Practice passed! (Progress not saved in Reference Mode)")
+                else:
+                    print("\n✗ Not passed this time - review the lesson and try again.")
+                    print("  (Progress not saved in Reference Mode)")
                 input("\n[Press Enter to continue...]")
                 return
             else:
@@ -123380,8 +123406,8 @@ def first_run_setup(progress: GameProgress):
     print("  CHARACTER CREATION")
     print("=" * 70)
     print("\nDefault: Grixle Mossroot, Goblin Druid")
-    choice = input("Use default? (y/n): ").strip().lower()
-    if choice != 'y':
+    choice = input("Use default? (Y/n): ").strip().lower()
+    if choice not in ('', 'y', 'yes'):
         name = input("\nYour name: ").strip()
         if name:
             progress.player_name = name
@@ -123430,7 +123456,7 @@ def main_menu(progress: Optional[GameProgress] = None):
             story_mode = StoryMode(progress)
             story_mode.run()
         elif choice == '2':
-            reference_mode = ReferenceMode()
+            reference_mode = ReferenceMode(progress)
             reference_mode.run()
         elif choice == '3':
             assessment = SkillAssessment()
@@ -123490,11 +123516,15 @@ def main_menu(progress: Optional[GameProgress] = None):
             print("\nThank you for playing!")
             input("\n[Press Enter...]")
         elif choice == '7':
-            progress.save_progress()
+            saved = progress.save_progress()
             print("\n" + "=" * 70)
             print("  FAREWELL, HERO")
             print("=" * 70)
-            print(f"\n✓ {progress.player_name}, your progress is saved.")
+            if saved:
+                print(f"\n✓ {progress.player_name}, your progress is saved.")
+            else:
+                print(f"\n⚠ {progress.player_name}, your progress could NOT be saved to")
+                print(f"  {progress.save_file}")
             print(f"✓ Rank: {progress.hero_rank}")
             print(f"✓ {progress.total_score} XP earned")
             print("\nFraylon awaits your return...")

@@ -48,6 +48,19 @@ game, plus documentation and repository housekeeping.
   "Return to main menu"; Reference Mode's "Back" returns to Act selection.
 - **Ctrl+C really saves** before saying "Progress saved".
 - Python version check no longer rejects a future Python 4.x.
+- **Mythic Hero of Fraylon is reachable.** Each lesson gives +5 Rep (905 in
+  all), but the top ranks needed 1,200 and 1,800, so passing every lesson
+  topped out at Logic Master. Rank thresholds now fit the 905 available
+  (Mythic Hero at 900); saves from earlier versions get their rank recomputed.
+- **Quiz accuracy:** three questions taught something inaccurate - a directory
+  with `__init__.py` is a *package* (not a module), `filter()` returns an
+  iterator (the question now wraps it in `list()`), and the f-string alignment
+  question used an undefined variable.
+- **Reference Mode** practice now says whether you passed (it always said
+  "Practice complete!"), and it honours the "Page long story text" setting.
+- The end-of-game screen mentions lessons you skipped instead of calling you a
+  master regardless; no "Progress saved!" message when auto-save is off or the
+  save failed; pressing Enter at "Use default?" keeps the default hero.
 
 ### Fixed — Gameplay & QA (the v2.2.0 game)
 - **The storyline is readable again.** Each lesson's story and teaching text
